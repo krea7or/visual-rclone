@@ -59,12 +59,7 @@ pub fn app_log(logs: &Logs, level: &str, text: impl Into<String>) {
 }
 
 fn now_hms() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // UTC is good enough for app-generated lines; rclone lines carry their own local time.
-    format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+    chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
 /// Parses `2026/12/03 12:42:59 NOTICE: msg` (rclone's default log format).

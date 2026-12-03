@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { call, errorText } from "../api/backend";
-import type { DaemonStatus, RemoteSummary } from "../api/types";
+import type { DaemonStatus, JobRecord, JobsSummary, RemoteSummary } from "../api/types";
 import { usePoll } from "../hooks/usePoll";
 
 export type Page = "home" | "explorer" | "remotes" | "tasks" | "transfers" | "mounts" | "logs" | "settings";
@@ -33,6 +33,9 @@ interface AppContextValue {
   toasts: Toast[];
   toast: (text: string, kind?: ToastKind) => void;
   dismissToast: (id: number) => void;
+  jobs: JobRecord[];
+  summary: JobsSummary | null;
+  refreshJobs: () => Promise<void>;
   confirm: (opts: ConfirmOptions) => Promise<boolean>;
   pendingConfirm: PendingConfirm | null;
   closeConfirm: (ok: boolean) => void;
@@ -46,8 +49,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [page, setPage] = useState<Page>("home");
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [summary, setSummary] = useState<JobsSummary | null>(null);
   const toastId = useRef(0);
   const lastState = useRef<string | null>(null);
+  const jobsKey = useRef("");
 
   const toast = useCallback((text: string, kind: ToastKind = "info") => {
     const id = ++toastId.current;
@@ -79,6 +85,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   usePoll(refreshStatus, 2000);
 
+  const refreshJobs = useCallback(async () => {
+    try {
+      const r = await call<{ jobs: JobRecord[]; summary: JobsSummary }>("jobs_list");
+      // Skip re-rendering the whole app when nothing changed.
+      const key = JSON.stringify(r);
+      if (key === jobsKey.current) return;
+      jobsKey.current = key;
+      setJobs(r.jobs);
+      setSummary(r.summary);
+    } catch {
+      /* backend not ready yet */
+    }
+  }, []);
+  usePoll(refreshJobs, summary?.running ? 1000 : 2500);
+
   const confirm = useCallback(
     (opts: ConfirmOptions) => new Promise<boolean>((resolve) => setPendingConfirm({ ...opts, resolve })),
     [],
@@ -102,11 +123,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts,
       toast,
       dismissToast,
+      jobs,
+      summary,
+      refreshJobs,
       confirm,
       pendingConfirm,
       closeConfirm,
     }),
-    [status, refreshStatus, remotes, refreshRemotes, page, toasts, toast, dismissToast, confirm, pendingConfirm, closeConfirm],
+    [status, refreshStatus, remotes, refreshRemotes, page, toasts, toast, dismissToast, jobs, summary, refreshJobs, confirm, pendingConfirm, closeConfirm],
   );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

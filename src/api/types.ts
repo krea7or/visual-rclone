@@ -33,3 +33,101 @@ export interface RemoteSummary {
   type: string;
   provider: string | null;
 }
+
+export interface TransferringFile {
+  name: string;
+  size: number;
+  bytes: number;
+  percentage: number;
+  speed: number;
+  speedAvg?: number;
+  eta: number | null;
+}
+
+export interface CoreStats {
+  bytes: number;
+  totalBytes: number;
+  speed: number;
+  eta: number | null;
+  errors: number;
+  lastError?: string;
+  transfers: number;
+  totalTransfers: number;
+  checks: number;
+  totalChecks: number;
+  deletes: number;
+  renames: number;
+  elapsedTime: number;
+  transferring?: TransferringFile[];
+}
+
+export interface JobRecord {
+  uid: string;
+  jobid: number;
+  label: string;
+  kind: string;
+  origin: string;
+  taskId: string | null;
+  src: string | null;
+  dst: string | null;
+  dryRun: boolean;
+  startedAt: number;
+  endedAt: number | null;
+  finished: boolean;
+  success: boolean;
+  error: string;
+  stats: CoreStats | null;
+}
+
+export interface JobsSummary {
+  running: number;
+  speed: number;
+  bytes: number;
+  totalBytes: number;
+  eta: number | null;
+}
+
+export type TaskMode = "copy" | "sync" | "move";
+
+export interface TaskLocation {
+  fs: string;
+  path: string;
+}
+
+export interface LastRun {
+  at: number;
+  success: boolean;
+  error: string;
+  jobUid: string;
+}
+
+export interface Task {
+  id: string;
+  name: string;
+  mode: TaskMode;
+  src: TaskLocation;
+  dst: TaskLocation;
+  filters: string[];
+  checksum: boolean;
+  createEmptyDirs: boolean;
+  lastRun: LastRun | null;
+}
+
+export interface PreviewItem {
+  path: string;
+  size: number | null;
+}
+
+export interface Preview {
+  copy: PreviewItem[];
+  delete: PreviewItem[];
+  move: PreviewItem[];
+  copyCount: number;
+  deleteCount: number;
+  moveCount: number;
+  copyBytes: number;
+  deleteBytes: number;
+  moveBytes: number;
+  errors: string[];
+  truncated: boolean;
+}

@@ -6,8 +6,10 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use tauri::AppHandle;
 
+use crate::jobs::StartJob;
 use crate::settings::Settings;
 use crate::state::AppState;
+use crate::tasks::Task;
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| format!("Falta el parámetro «{key}»"))
@@ -21,7 +23,7 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
     let _ = app;
     match cmd {
         "status" => to_value(state.daemon.status()),
-        "restart" => to_value(state.daemon.start(&state.settings())?),
+        "restart" => to_value(state.restart_daemon()?),
         "rc" => {
             let method = arg_str(&args, "method")?;
             let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -44,6 +46,54 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
             to_value(new)
         }
         "remotes" => remotes(state),
+
+        // ---- Jobs ----
+        "job_start" => {
+            let req: StartJob = serde_json::from_value(args).map_err(|e| format!("Trabajo inválido: {e}"))?;
+            to_value(state.jobs.start(&state.daemon, req)?)
+        }
+        "job_stop" => {
+            state.jobs.stop(&state.daemon, arg_str(&args, "uid")?)?;
+            Ok(Value::Null)
+        }
+        "job_get" => to_value(state.jobs.get(arg_str(&args, "uid")?)),
+        "jobs_list" => {
+            let (jobs, summary) = state.jobs.snapshot();
+            Ok(json!({ "jobs": jobs, "summary": summary }))
+        }
+        "jobs_clear" => {
+            state.jobs.clear_finished();
+            Ok(Value::Null)
+        }
+
+        // ---- Tasks ----
+        "tasks_list" => to_value(state.tasks.all()),
+        "task_save" => {
+            let task: Task = serde_json::from_value(args.get("task").cloned().unwrap_or_default())
+                .map_err(|e| format!("Tarea inválida: {e}"))?;
+            to_value(state.tasks.save(task)?)
+        }
+        "task_delete" => {
+            state.tasks.delete(arg_str(&args, "id")?)?;
+            Ok(Value::Null)
+        }
+        "task_run" => {
+            let task = state.tasks.get(arg_str(&args, "id")?)?;
+            task.validate()?;
+            to_value(state.jobs.start(&state.daemon, task.start_request("task"))?)
+        }
+        "task_preview" => {
+            let task: Task = match args.get("task") {
+                Some(t) => serde_json::from_value(t.clone()).map_err(|e| format!("Tarea inválida: {e}"))?,
+                None => state.tasks.get(arg_str(&args, "id")?)?,
+            };
+            let binary = state.daemon.status().binary.ok_or("rclone no está disponible")?;
+            state.tasks.preview(&task, arg_str(&args, "token")?, &binary, &state.settings())
+        }
+        "task_preview_cancel" => {
+            state.tasks.cancel_preview(arg_str(&args, "token")?);
+            Ok(Value::Null)
+        }
         "local_roots" => to_value(local_roots()),
         "platform" => Ok(json!({ "os": std::env::consts::OS, "arch": std::env::consts::ARCH })),
         other => Err(format!("Comando desconocido: {other}")),

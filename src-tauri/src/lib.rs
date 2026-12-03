@@ -1,7 +1,9 @@
 mod commands;
+mod jobs;
 mod rclone;
 mod settings;
 mod state;
+mod tasks;
 
 #[cfg(debug_assertions)]
 mod bridge;
@@ -37,6 +39,16 @@ pub fn run() {
             std::thread::spawn(move || {
                 let state = handle.state::<AppState>();
                 let _ = state.daemon.start(&state.settings());
+            });
+
+            // Job monitor: refreshes progress and records results once per second.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                let state = handle.state::<AppState>();
+                for job in state.jobs.poll(&state.daemon) {
+                    state.tasks.record_result(&job);
+                }
             });
 
             #[cfg(debug_assertions)]

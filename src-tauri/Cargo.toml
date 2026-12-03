@@ -24,6 +24,7 @@ base64 = "0.22"
 getrandom = "0.3"
 which = "7"
 tiny_http = "0.12"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [profile.release]
 codegen-units = 1

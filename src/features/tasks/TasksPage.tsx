@@ -1,0 +1,161 @@
+import { useCallback, useEffect, useState } from "react";
+import { Eye, Pencil, Play, Plus, Trash2 } from "lucide-react";
+import { call, errorText } from "../../api/backend";
+import { fullPath } from "../../api/rclone";
+import type { Task } from "../../api/types";
+import { useApp } from "../../app/store";
+import { formatDate } from "../../lib/format";
+import { PreviewDialog } from "./PreviewDialog";
+import { MODE_INFO, TaskEditor, emptyTask } from "./TaskEditor";
+
+export function TasksPage() {
+  const { toast, confirm, refreshJobs, go, jobs, status } = useApp();
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [editing, setEditing] = useState<Task | null>(null);
+  const [preview, setPreview] = useState<{ task: Task; run: boolean } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setTasks(await call<Task[]>("tasks_list"));
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // Refresh "last run" when a task job finishes.
+  const finishedTaskJobs = jobs.filter((j) => j.taskId && j.finished).length;
+  useEffect(() => {
+    load();
+  }, [finishedTaskJobs, load]);
+
+  const runningTaskIds = new Set(jobs.filter((j) => !j.finished && j.taskId).map((j) => j.taskId));
+
+  const execute = async (t: Task) => {
+    setPreview(null);
+    try {
+      await call("task_run", { id: t.id });
+      toast(`«${t.name}» en marcha`, "ok");
+      refreshJobs();
+      go("transfers");
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+
+  // Sync and move can delete files: always show what will happen first.
+  const run = (t: Task) => (t.mode === "copy" ? execute(t) : setPreview({ task: t, run: true }));
+
+  const remove = async (t: Task) => {
+    const ok = await confirm({
+      title: `¿Eliminar la tarea «${t.name}»?`,
+      body: <p>Solo se borra la tarea guardada; los archivos no se tocan.</p>,
+      confirmLabel: "Eliminar tarea",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await call("task_delete", { id: t.id });
+      load();
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+
+  const disabled = status?.state !== "running";
+
+  return (
+    <section className="page">
+      <header className="page-head">
+        <h1>Tareas</h1>
+        <div className="row">
+          <button className="btn btn-primary" onClick={() => setEditing(emptyTask())}>
+            <Plus size={15} /> Nueva tarea
+          </button>
+        </div>
+      </header>
+      <p className="lead">Guarda copias y sincronizaciones que repites a menudo y ejecútalas con un clic. Antes de sincronizar o mover verás qué se va a cambiar.</p>
+
+      {tasks.length === 0 ? (
+        <div className="empty">
+          <p>Aún no hay tareas. Por ejemplo: «Fotos del Mac a Google Drive», copiando cada día lo nuevo.</p>
+          <button className="btn btn-primary" onClick={() => setEditing(emptyTask())}>
+            <Plus size={15} /> Nueva tarea
+          </button>
+        </div>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>Tarea</th>
+              <th>Origen y destino</th>
+              <th>Última ejecución</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {tasks.map((t) => (
+              <tr key={t.id}>
+                <td>
+                  <strong>{t.name}</strong>
+                  <div>
+                    <span className={`tag ${t.mode === "copy" ? "tag-accent" : "tag-warn"}`}>{MODE_INFO[t.mode].label}</span>
+                    {t.filters.length > 0 && <span className="tag">{t.filters.length} filtros</span>}
+                  </div>
+                </td>
+                <td className="mono small">
+                  <div>{fullPath(t.src.fs, t.src.path)}</div>
+                  <div className="muted">⟶ {fullPath(t.dst.fs, t.dst.path)}</div>
+                </td>
+                <td>
+                  {runningTaskIds.has(t.id) ? (
+                    <span className="tag tag-run">En curso</span>
+                  ) : t.lastRun ? (
+                    <>
+                      <span className={`tag ${t.lastRun.success ? "tag-ok" : "tag-error"}`}>{t.lastRun.success ? "Correcta" : "Con error"}</span>
+                      <div className="muted small">{formatDate(new Date(t.lastRun.at).toISOString())}</div>
+                      {!t.lastRun.success && <div className="text-danger small error-line">{t.lastRun.error}</div>}
+                    </>
+                  ) : (
+                    <span className="muted">Nunca</span>
+                  )}
+                </td>
+                <td className="actions">
+                  <button className="btn btn-sm" onClick={() => run(t)} disabled={disabled || runningTaskIds.has(t.id)}>
+                    <Play size={13} /> Ejecutar
+                  </button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => setPreview({ task: t, run: false })} disabled={disabled}>
+                    <Eye size={14} /> Vista previa
+                  </button>
+                  <button className="icon-btn" aria-label={`Editar ${t.name}`} title="Editar" onClick={() => setEditing(t)}>
+                    <Pencil size={15} />
+                  </button>
+                  <button className="icon-btn" aria-label={`Eliminar ${t.name}`} title="Eliminar" onClick={() => remove(t)}>
+                    <Trash2 size={15} />
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      {editing && (
+        <TaskEditor
+          initial={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null);
+            load();
+          }}
+        />
+      )}
+      {preview && (
+        <PreviewDialog task={preview.task} onClose={() => setPreview(null)} onRun={preview.run ? () => execute(preview.task) : undefined} />
+      )}
+    </section>
+  );
+}

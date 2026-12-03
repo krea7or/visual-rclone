@@ -329,3 +329,57 @@ th.col-size .th-btn { text-align: right; }
   .files .col-date { display: none; }
   .pane-foot .muted { display: none; }
 }
+
+/* ---------- Utilities ---------- */
+.small { font-size: 12px; }
+.block { display: block; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.text-danger { color: var(--danger); }
+.text-warn { color: color-mix(in srgb, var(--signal) 70%, var(--ink)); }
+.tag-warn { color: color-mix(in srgb, var(--signal) 75%, var(--ink)); border-color: color-mix(in srgb, var(--signal) 50%, var(--line)); }
+.tag + .tag { margin-left: 4px; }
+.error-line { max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.section-row { margin: 28px 0 10px; }
+.section-row .section-title { margin: 0; }
+
+/* ---------- Transfers ---------- */
+.jobs { display: flex; flex-direction: column; gap: 10px; }
+.job { padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--signal); border-radius: var(--r-md); display: flex; flex-direction: column; gap: 10px; }
+.job-head { display: flex; align-items: flex-start; gap: 10px; }
+.job-head > div { flex: 1; min-width: 0; }
+.job-route { margin: 2px 0 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-stats { display: flex; gap: 16px; align-items: center; font-size: 12.5px; flex-wrap: wrap; }
+.job-stats .flow-speed { color: color-mix(in srgb, var(--signal) 70%, var(--ink)); font-weight: 600; }
+.job-files { list-style: none; margin: 0; padding: 8px 0 0; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.job-files li { display: grid; grid-template-columns: 1fr 50px 90px; gap: 10px; }
+.job-files li .num { text-align: right; }
+.bwlimit { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.bwlimit .segmented button { padding: 5px 9px; font-size: 12.5px; }
+.bw-input { width: 110px !important; height: 30px !important; }
+
+/* ---------- Tasks ---------- */
+.location-picker { display: grid; grid-template-columns: minmax(140px, 220px) 1fr auto; gap: 6px; }
+.folder-list { list-style: none; margin: 0; padding: 0; height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-md); }
+.folder-list button { width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 0; background: none; cursor: pointer; text-align: left; }
+.folder-list button:hover { background: var(--accent-soft); }
+.crumbs.plain { border: 0; padding: 0 0 8px; }
+.footer-path { max-width: 45%; font-size: 12px; }
+.preview-summary { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r-md); margin-bottom: 12px; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
+.tabs button { border: 0; background: none; padding: 7px 10px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs button.on { color: var(--ink); border-bottom-color: var(--accent); font-weight: 500; }
+.preview-list { list-style: none; margin: 0; padding: 0; max-height: 340px; overflow: auto; font-size: 12.5px; }
+.preview-list li { display: grid; grid-template-columns: 1fr auto; gap: 12px; padding: 4px 4px; border-bottom: 1px solid var(--line); user-select: text; -webkit-user-select: text; }
+
+/* ---------- Logs ---------- */
+.log-search { width: 220px !important; }
+.log { flex: 1; min-height: 0; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 8px 0; font-family: var(--mono); font-size: 12px; user-select: text; -webkit-user-select: text; }
+.log > p { padding: 0 12px; }
+.log-line { display: grid; grid-template-columns: 64px 68px 1fr; gap: 8px; padding: 1px 12px; }
+.log-line:hover { background: var(--panel-2); }
+.log-time { color: var(--muted); }
+.log-level { color: var(--muted); }
+.log-text { white-space: pre-wrap; word-break: break-word; }
+.lvl-error .log-level, .lvl-critical .log-level, .lvl-error .log-text { color: var(--danger); }
+.lvl-notice .log-level, .lvl-warning .log-level { color: color-mix(in srgb, var(--signal) 75%, var(--ink)); }
+.lvl-app .log-level { color: var(--accent); }
