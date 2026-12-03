@@ -15,10 +15,32 @@ export function SettingsPage() {
   const { toast, refreshStatus, refreshRemotes, status } = useApp();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [saving, setSaving] = useState(false);
+  const [autostart, setAutostart] = useState<boolean | null>(null);
 
   useEffect(() => {
     call<Settings>("settings_get").then(setSettings, (e) => toast(errorText(e), "error"));
+    call<boolean>("autostart_get").then(setAutostart, () => setAutostart(null));
   }, [toast]);
+
+  const toggleAutostart = async (enabled: boolean) => {
+    try {
+      setAutostart(await call<boolean>("autostart_set", { enabled }));
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+
+  /** App preferences apply at once; they don't need an rclone restart. */
+  const setPref = async <K extends "closeToTray" | "notifyOnFinish">(k: K, v: boolean) => {
+    if (!settings) return;
+    const next = { ...settings, [k]: v };
+    setSettings(next);
+    try {
+      await call("settings_set", { settings: next });
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
 
   if (!settings) return <section className="page"><h1>Ajustes</h1></section>;
 
@@ -98,6 +120,33 @@ export function SettingsPage() {
           {saving ? "Guardando…" : "Guardar y reiniciar rclone"}
         </button>
       </div>
+
+      <fieldset className="form section-gap">
+        <legend>Aplicación</legend>
+        <label className="check">
+          <input type="checkbox" checked={settings.closeToTray} onChange={(e) => setPref("closeToTray", e.target.checked)} />
+          <span>
+            Seguir en la barra de menús o la bandeja al cerrar la ventana
+            <span className="field-help block">Necesario para que las tareas programadas y los montajes sigan funcionando.</span>
+          </span>
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={settings.notifyOnFinish} onChange={(e) => setPref("notifyOnFinish", e.target.checked)} />
+          <span>
+            Avisar cuando termine una transferencia
+            <span className="field-help block">Siempre para las tareas programadas; para el resto, solo si la ventana no está delante.</span>
+          </span>
+        </label>
+        {autostart !== null && (
+          <label className="check">
+            <input type="checkbox" checked={autostart} onChange={(e) => toggleAutostart(e.target.checked)} />
+            <span>
+              Abrir al iniciar sesión
+              <span className="field-help block">Arranca en segundo plano, sin abrir la ventana.</span>
+            </span>
+          </label>
+        )}
+      </fieldset>
     </section>
   );
 }

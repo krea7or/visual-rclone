@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { Eye, Pencil, Play, Plus, Trash2 } from "lucide-react";
-import { call, errorText } from "../../api/backend";
+import { CalendarClock, Eye, Pencil, Play, Plus, Trash2 } from "lucide-react";
+import { call, errorText, inTauri } from "../../api/backend";
 import { fullPath } from "../../api/rclone";
 import type { Task } from "../../api/types";
 import { useApp } from "../../app/store";
@@ -31,6 +31,20 @@ export function TasksPage() {
   useEffect(() => {
     load();
   }, [finishedTaskJobs, load]);
+
+  // The tray menu asks to preview sync/move tasks before running them.
+  useEffect(() => {
+    if (!inTauri) return;
+    let unlisten: (() => void) | undefined;
+    import("@tauri-apps/api/event").then(({ listen }) =>
+      listen<string>("open-task-preview", async (e) => {
+        const list = await call<Task[]>("tasks_list");
+        const t = list.find((x) => x.id === e.payload);
+        if (t) setPreview({ task: t, run: true });
+      }).then((u) => (unlisten = u)),
+    );
+    return () => unlisten?.();
+  }, []);
 
   const runningTaskIds = new Set(jobs.filter((j) => !j.finished && j.taskId).map((j) => j.taskId));
 
@@ -105,6 +119,11 @@ export function TasksPage() {
                     <span className={`tag ${t.mode === "copy" ? "tag-accent" : "tag-warn"}`}>{MODE_INFO[t.mode].label}</span>
                     {t.filters.length > 0 && <span className="tag">{t.filters.length} filtros</span>}
                   </div>
+                  {t.schedule?.enabled && t.nextRun && (
+                    <div className="muted small next-run">
+                      <CalendarClock size={13} /> Próxima: {formatDate(new Date(t.nextRun).toISOString())}
+                    </div>
+                  )}
                 </td>
                 <td className="mono small">
                   <div>{fullPath(t.src.fs, t.src.path)}</div>

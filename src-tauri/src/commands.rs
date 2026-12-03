@@ -5,8 +5,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tauri::AppHandle;
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::jobs::StartJob;
+use crate::mounts::SavedMount;
 use crate::settings::Settings;
 use crate::state::AppState;
 use crate::tasks::Task;
@@ -20,10 +23,9 @@ fn to_value<T: Serialize>(v: T) -> Result<Value, String> {
 }
 
 pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Result<Value, String> {
-    let _ = app;
     match cmd {
         "status" => to_value(state.daemon.status()),
-        "restart" => to_value(state.restart_daemon()?),
+        "restart" => to_value(crate::start_daemon(app)?),
         "rc" => {
             let method = arg_str(&args, "method")?;
             let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -31,7 +33,8 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
         }
         "logs" => {
             let since = args.get("since").and_then(Value::as_u64).unwrap_or(0);
-            to_value(state.daemon.logs.lock().unwrap().since(since))
+            let logs = state.daemon.logs.lock().unwrap();
+            Ok(json!({ "epoch": logs.epoch, "lines": logs.since(since) }))
         }
         "logs_clear" => {
             state.daemon.logs.lock().unwrap().clear();
@@ -67,14 +70,17 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
         }
 
         // ---- Tasks ----
-        "tasks_list" => to_value(state.tasks.all()),
+        "tasks_list" => to_value(state.tasks.all_with_next_run()),
         "task_save" => {
             let task: Task = serde_json::from_value(args.get("task").cloned().unwrap_or_default())
                 .map_err(|e| format!("Tarea inválida: {e}"))?;
-            to_value(state.tasks.save(task)?)
+            let saved = state.tasks.save(task)?;
+            crate::tray::refresh(app);
+            to_value(saved)
         }
         "task_delete" => {
             state.tasks.delete(arg_str(&args, "id")?)?;
+            crate::tray::refresh(app);
             Ok(Value::Null)
         }
         "task_run" => {
@@ -92,6 +98,48 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
         }
         "task_preview_cancel" => {
             state.tasks.cancel_preview(arg_str(&args, "token")?);
+            Ok(Value::Null)
+        }
+        // ---- Mounts ----
+        "mounts_list" => Ok(state.mounts.status(&state.daemon)),
+        "mount_save" => {
+            let m: SavedMount = serde_json::from_value(args.get("mount").cloned().unwrap_or_default())
+                .map_err(|e| format!("Montaje inválido: {e}"))?;
+            to_value(state.mounts.save(m)?)
+        }
+        "mount_delete" => {
+            state.mounts.delete(&state.daemon, arg_str(&args, "id")?)?;
+            Ok(Value::Null)
+        }
+        "mount_start" => {
+            state.mounts.mount(&state.daemon, arg_str(&args, "id")?)?;
+            Ok(Value::Null)
+        }
+        "mount_stop" => {
+            state.mounts.unmount(&state.daemon, arg_str(&args, "id")?)?;
+            Ok(Value::Null)
+        }
+        "mount_suggest" => Ok(json!(crate::mounts::suggest_point(arg_str(&args, "remote")?))),
+
+        // ---- System ----
+        "autostart_get" => Ok(json!(app.autolaunch().is_enabled().unwrap_or(false))),
+        "autostart_set" => {
+            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let al = app.autolaunch();
+            if enabled { al.enable() } else { al.disable() }.map_err(|e| format!("No se pudo cambiar el inicio automático: {e}"))?;
+            Ok(json!(al.is_enabled().unwrap_or(enabled)))
+        }
+        "open_path" => {
+            let path = arg_str(&args, "path")?;
+            app.opener().open_path(path, None::<&str>).map_err(|e| format!("No se pudo abrir {path}: {e}"))?;
+            Ok(Value::Null)
+        }
+        "open_url" => {
+            let url = arg_str(&args, "url")?;
+            if !url.starts_with("https://") {
+                return Err("Solo se abren enlaces https".into());
+            }
+            app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
         "local_roots" => to_value(local_roots()),

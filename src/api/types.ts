@@ -101,6 +101,17 @@ export interface LastRun {
   jobUid: string;
 }
 
+export type ScheduleKind = "interval" | "daily" | "weekly";
+
+export interface Schedule {
+  enabled: boolean;
+  kind: ScheduleKind;
+  everyMinutes: number;
+  time: string;
+  /** 0 = domingo … 6 = sábado */
+  days: number[];
+}
+
 export interface Task {
   id: string;
   name: string;
@@ -110,7 +121,10 @@ export interface Task {
   filters: string[];
   checksum: boolean;
   createEmptyDirs: boolean;
+  schedule: Schedule | null;
   lastRun: LastRun | null;
+  lastTriggered?: number;
+  nextRun?: number | null;
 }
 
 export interface PreviewItem {
@@ -130,4 +144,24 @@ export interface Preview {
   moveBytes: number;
   errors: string[];
   truncated: boolean;
+}
+
+export interface SavedMount {
+  id: string;
+  src: TaskLocation;
+  mountPoint: string;
+  mountType: string;
+  cacheMode: "off" | "minimal" | "writes" | "full";
+  readOnly: boolean;
+  autoMount: boolean;
+  active?: boolean;
+}
+
+export interface MountPrereqs {
+  types: string[];
+  autoType: string | null;
+  fuseInstalled: boolean;
+  os: string;
+  message: string | null;
+  link: string | null;
 }

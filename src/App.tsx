@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Cloud, Columns2, Gauge, ListChecks, ScrollText, Settings as SettingsIcon } from "lucide-react";
+import { ArrowLeftRight, Cloud, Columns2, Gauge, HardDrive, ListChecks, ScrollText, Settings as SettingsIcon } from "lucide-react";
 import { AppProvider, useApp, type Page } from "./app/store";
 import { Sidebar, type NavItem } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
@@ -6,6 +6,7 @@ import { ConfirmDialog, Toasts } from "./components/Overlays";
 import { ExplorerPage } from "./features/explorer/ExplorerPage";
 import { HomePage } from "./features/home/HomePage";
 import { LogsPage } from "./features/logs/LogsPage";
+import { MountsPage } from "./features/mounts/MountsPage";
 import { RemotesPage } from "./features/remotes/RemotesPage";
 import { TasksPage } from "./features/tasks/TasksPage";
 import { TransfersPage } from "./features/transfers/TransfersPage";
@@ -18,6 +19,7 @@ function useNav(): NavItem[] {
     { page: "explorer", label: "Explorador", icon: Columns2 },
     { page: "tasks", label: "Tareas", icon: ListChecks },
     { page: "transfers", label: "Transferencias", icon: ArrowLeftRight, badge: summary?.running },
+    { page: "mounts", label: "Montajes", icon: HardDrive },
     { page: "remotes", label: "Remotos", icon: Cloud },
     { page: "logs", label: "Registro", icon: ScrollText },
     { page: "settings", label: "Ajustes", icon: SettingsIcon },
@@ -34,6 +36,8 @@ function CurrentPage({ page }: { page: Page }) {
       return <TasksPage />;
     case "transfers":
       return <TransfersPage />;
+    case "mounts":
+      return <MountsPage />;
     case "logs":
       return <LogsPage />;
     case "settings":

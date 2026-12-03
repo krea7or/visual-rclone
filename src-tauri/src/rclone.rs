@@ -11,6 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::guard::Guard;
 use crate::settings::Settings;
 
 const MAX_LOG_LINES: usize = 5000;
@@ -24,10 +25,17 @@ pub struct LogLine {
     pub text: String,
 }
 
-#[derive(Default)]
 pub struct LogBuffer {
     lines: VecDeque<LogLine>,
     next_seq: u64,
+    /// Changes every time the app starts, so a UI that outlived the backend can tell.
+    pub epoch: String,
+}
+
+impl Default for LogBuffer {
+    fn default() -> Self {
+        Self { lines: VecDeque::new(), next_seq: 0, epoch: random_hex(6) }
+    }
 }
 
 impl LogBuffer {
@@ -108,12 +116,14 @@ pub struct Daemon {
     child: Mutex<Option<Child>>,
     conn: Mutex<Option<Conn>>,
     status: Mutex<DaemonStatus>,
+    guard: Mutex<Guard>,
     pub logs: Logs,
 }
 
 impl Daemon {
-    pub fn new(logs: Logs) -> Self {
+    pub fn new(logs: Logs, pidfile: PathBuf) -> Self {
         Self {
+            guard: Mutex::new(Guard::new(pidfile)),
             child: Mutex::new(None),
             conn: Mutex::new(None),
             status: Mutex::new(DaemonStatus {
@@ -160,6 +170,9 @@ impl Daemon {
     /// Starts `rclone rcd` and waits until it answers. Stops any previous instance first.
     pub fn start(&self, settings: &Settings) -> Result<DaemonStatus, String> {
         self.stop();
+        if let Some(pid) = self.guard.lock().unwrap().kill_stale() {
+            app_log(&self.logs, "APP", format!("Detenido un rclone anterior que había quedado en marcha (PID {pid})"));
+        }
         {
             let mut st = self.status.lock().unwrap();
             st.state = DaemonState::Starting;
@@ -227,6 +240,7 @@ impl Daemon {
             });
         }
 
+        self.guard.lock().unwrap().protect(&child);
         *self.child.lock().unwrap() = Some(child);
         let auth = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
         *self.conn.lock().unwrap() =
@@ -290,6 +304,7 @@ impl Daemon {
             }
             let _ = child.kill();
             let _ = child.wait();
+            self.guard.lock().unwrap().release();
             app_log(&self.logs, "APP", "rclone detenido");
         }
         let mut st = self.status.lock().unwrap();

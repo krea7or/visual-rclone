@@ -135,6 +135,10 @@ impl Jobs {
         Ok(())
     }
 
+    pub fn running_for_task(&self, task_id: &str) -> bool {
+        self.list.lock().unwrap().iter().any(|j| !j.finished && j.task_id.as_deref() == Some(task_id))
+    }
+
     pub fn get(&self, uid: &str) -> Option<JobRecord> {
         self.list.lock().unwrap().iter().find(|j| j.uid == uid).cloned()
     }

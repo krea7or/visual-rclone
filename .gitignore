@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# rclone binaries for the installer (scripts/fetch-rclone.mjs)
+src-tauri/binaries/rclone-*

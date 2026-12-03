@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
-use crate::jobs::{JobRecord, StartJob};
+use crate::jobs::{JobRecord, StartJob, now_ms};
+use crate::scheduler::{self, Schedule};
 use crate::rclone::{hide_console, random_hex};
 use crate::settings::{Settings, read_json, write_json};
 
@@ -58,7 +59,14 @@ pub struct Task {
     pub filters: Vec<String>,
     pub checksum: bool,
     pub create_empty_dirs: bool,
+    pub schedule: Option<Schedule>,
     pub last_run: Option<LastRun>,
+    /// When the scheduler last started it (ms). Also set when a schedule is created,
+    /// so a new schedule never fires for a slot that is already in the past.
+    pub last_triggered: u64,
+    /// Output only: next scheduled start (ms).
+    #[serde(skip_deserializing)]
+    pub next_run: Option<u64>,
 }
 
 impl Task {
@@ -74,6 +82,9 @@ impl Task {
         }
         if self.src.full() == self.dst.full() {
             return Err("El origen y el destino son la misma carpeta.".into());
+        }
+        if let Some(s) = &self.schedule {
+            s.validate()?;
         }
         for f in &self.filters {
             let f = f.trim();
@@ -153,6 +164,16 @@ impl Tasks {
         self.list.lock().unwrap().clone()
     }
 
+    /// Tasks with `next_run` filled in, for the UI.
+    pub fn all_with_next_run(&self) -> Vec<Task> {
+        let now = chrono::Local::now();
+        let mut list = self.all();
+        for t in &mut list {
+            t.next_run = t.schedule.as_ref().and_then(|s| scheduler::next_run(s, now, t.last_triggered));
+        }
+        list
+    }
+
     pub fn get(&self, id: &str) -> Result<Task, String> {
         self.list.lock().unwrap().iter().find(|t| t.id == id).cloned().ok_or_else(|| "La tarea ya no existe".into())
     }
@@ -161,12 +182,15 @@ impl Tasks {
         task.validate()?;
         task.name = task.name.trim().to_string();
         let mut list = self.list.lock().unwrap();
+        task.next_run = None;
         if task.id.is_empty() {
             task.id = random_hex(6);
             task.last_run = None;
+            task.last_triggered = now_ms();
             list.push(task.clone());
         } else if let Some(t) = list.iter_mut().find(|t| t.id == task.id) {
             task.last_run = t.last_run.clone();
+            task.last_triggered = if t.schedule != task.schedule { now_ms() } else { t.last_triggered };
             *t = task.clone();
         } else {
             return Err("La tarea ya no existe".into());

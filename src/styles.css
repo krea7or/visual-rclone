@@ -383,3 +383,18 @@ th.col-size .th-btn { text-align: right; }
 .lvl-error .log-level, .lvl-critical .log-level, .lvl-error .log-text { color: var(--danger); }
 .lvl-notice .log-level, .lvl-warning .log-level { color: color-mix(in srgb, var(--signal) 75%, var(--ink)); }
 .lvl-app .log-level { color: var(--accent); }
+
+/* ---------- Phase 3 ---------- */
+.mb { margin-bottom: 16px; }
+.section-gap { margin-top: 32px; }
+.inline-ico { vertical-align: -2px; }
+.next-run { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
+.schedule { padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--panel-2); gap: 12px; margin: 0; }
+.num-input { width: 80px !important; }
+.unit-select { width: auto !important; }
+.time-input { width: 110px !important; }
+.days { display: inline-flex; gap: 4px; }
+.days button { width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.days button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.input-group > select { flex: 1; min-width: 0; }
+.form .segmented { align-self: flex-start; }

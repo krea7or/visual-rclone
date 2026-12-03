@@ -1,16 +1,23 @@
 mod commands;
+mod guard;
 mod jobs;
+mod mounts;
 mod rclone;
+mod scheduler;
 mod settings;
 mod state;
 mod tasks;
+mod tray;
 
 #[cfg(debug_assertions)]
 mod bridge;
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager, RunEvent};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 
+use jobs::JobRecord;
 use state::AppState;
 
 /// Single entry point from the UI: `invoke("call", { cmd, args })`.
@@ -24,45 +31,143 @@ async fn call(app: AppHandle, cmd: String, args: Option<Value>) -> Result<Value,
     .map_err(|e| e.to_string())?
 }
 
+/// Starts rclone and then the mounts marked as automatic.
+pub fn start_daemon(app: &AppHandle) -> Result<rclone::DaemonStatus, String> {
+    let state = app.state::<AppState>();
+    let st = state.restart_daemon()?;
+    state.mounts.mount_all_auto(&state.daemon);
+    Ok(st)
+}
+
+fn notify_finished(app: &AppHandle, job: &JobRecord) {
+    let state = app.state::<AppState>();
+    if !state.settings().notify_on_finish || job.dry_run {
+        return;
+    }
+    // Scheduled jobs always notify; the rest only when the window isn't in front.
+    let window_in_front = app
+        .get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false);
+    if job.origin != "schedule" && window_in_front {
+        return;
+    }
+    let (title, body) = if job.success {
+        (format!("Terminado: {}", job.label), "La transferencia se completó correctamente.".to_string())
+    } else {
+        (format!("Error en {}", job.label), job.error.clone())
+    };
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// Refreshes job progress once per second, records results and keeps the tray current.
+fn job_monitor(app: AppHandle) {
+    let mut last_running = usize::MAX;
+    loop {
+        std::thread::sleep(Duration::from_millis(1000));
+        let state = app.state::<AppState>();
+        let finished = state.jobs.poll(&state.daemon);
+        for job in &finished {
+            state.tasks.record_result(job);
+            notify_finished(&app, job);
+        }
+        let running = state.jobs.snapshot().1.running;
+        if running != last_running || !finished.is_empty() {
+            last_running = running;
+            tray::refresh(&app);
+        }
+    }
+}
+
+/// Starts scheduled tasks when they are due. Runs every 20 seconds.
+fn task_scheduler(app: AppHandle) {
+    loop {
+        std::thread::sleep(Duration::from_secs(20));
+        let state = app.state::<AppState>();
+        if !state.daemon.is_running() {
+            continue;
+        }
+        let now = chrono::Local::now();
+        for task in state.tasks.all() {
+            let Some(sched) = &task.schedule else { continue };
+            if !scheduler::is_due(sched, now, task.last_triggered) || state.jobs.running_for_task(&task.id) {
+                continue;
+            }
+            state.tasks.update(&task.id, |t| t.last_triggered = jobs::now_ms());
+            match state.jobs.start(&state.daemon, task.start_request("schedule")) {
+                Ok(_) => rclone::app_log(&state.daemon.logs, "APP", format!("Tarea programada iniciada: {}", task.name)),
+                Err(e) => {
+                    rclone::app_log(&state.daemon.logs, "ERROR", format!("No se pudo iniciar «{}»: {e}", task.name));
+                    state.tasks.update(&task.id, |t| {
+                        t.last_run = Some(tasks::LastRun { at: jobs::now_ms(), success: false, error: e.clone(), job_uid: String::new() })
+                    });
+                }
+            }
+        }
+        tray::refresh(&app);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        // Must be first: a second launch just brings the running window forward.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_main(app)))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
         .invoke_handler(tauri::generate_handler![call])
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&config_dir)?;
             app.manage(AppState::new(config_dir));
 
+            // Opened at login: stay in the tray.
+            if std::env::args().any(|a| a == "--hidden") {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
+
+            tray::create(app.handle())?;
+
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                let state = handle.state::<AppState>();
-                let _ = state.daemon.start(&state.settings());
+                let _ = start_daemon(&handle);
             });
-
-            // Job monitor: refreshes progress and records results once per second.
             let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(1000));
-                let state = handle.state::<AppState>();
-                for job in state.jobs.poll(&state.daemon) {
-                    state.tasks.record_result(&job);
-                }
-            });
+            std::thread::spawn(move || job_monitor(handle));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || task_scheduler(handle));
 
             #[cfg(debug_assertions)]
             bridge::start(app.handle().clone());
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if app.state::<AppState>().settings().close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error al iniciar Visual Rclone");
 
-    app.run(|app, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app, event| match event {
+        RunEvent::Exit => {
             if let Some(state) = app.try_state::<AppState>() {
                 state.daemon.stop();
             }
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => tray::show_main(app),
+        _ => {}
     });
 }

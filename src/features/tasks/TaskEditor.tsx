@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { call, errorText } from "../../api/backend";
-import type { Task, TaskMode } from "../../api/types";
+import type { Schedule, ScheduleKind, Task, TaskMode } from "../../api/types";
 import { useApp } from "../../app/store";
 import { LocationPicker } from "../../components/LocationPicker";
 import { Modal } from "../../components/Modal";
@@ -21,8 +21,79 @@ export function emptyTask(): Task {
     filters: [],
     checksum: false,
     createEmptyDirs: true,
+    schedule: null,
     lastRun: null,
   };
+}
+
+const DEFAULT_SCHEDULE: Schedule = { enabled: true, kind: "daily", everyMinutes: 60, time: "02:00", days: [1, 2, 3, 4, 5] };
+const DAYS = ["D", "L", "M", "X", "J", "V", "S"];
+const DAY_NAMES = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+
+function ScheduleEditor({ value, onChange }: { value: Schedule | null; onChange: (s: Schedule | null) => void }) {
+  const s = value ?? { ...DEFAULT_SCHEDULE, enabled: false };
+  const set = (patch: Partial<Schedule>) => onChange({ ...s, ...patch });
+  const hours = s.everyMinutes % 60 === 0;
+  return (
+    <fieldset className="form schedule">
+      <label className="check">
+        <input type="checkbox" checked={s.enabled} onChange={(e) => onChange(e.target.checked ? { ...s, enabled: true } : value && { ...value, enabled: false })} />
+        <span>Ejecutar automáticamente</span>
+      </label>
+      {s.enabled && (
+        <>
+          <div className="segmented">
+            {(["interval", "daily", "weekly"] as ScheduleKind[]).map((k) => (
+              <button key={k} type="button" className={s.kind === k ? "on" : ""} onClick={() => set({ kind: k })}>
+                {k === "interval" ? "Cada cierto tiempo" : k === "daily" ? "Cada día" : "Algunos días"}
+              </button>
+            ))}
+          </div>
+          {s.kind === "interval" ? (
+            <div className="row">
+              <span>Cada</span>
+              <input
+                type="number"
+                className="num-input"
+                min={1}
+                value={hours ? s.everyMinutes / 60 : s.everyMinutes}
+                onChange={(e) => set({ everyMinutes: Math.max(1, Number(e.target.value) || 1) * (hours ? 60 : 1) })}
+              />
+              <select className="unit-select" value={hours ? "h" : "m"} onChange={(e) => set({ everyMinutes: e.target.value === "h" ? Math.max(1, Math.round(s.everyMinutes / 60)) * 60 : Math.max(5, s.everyMinutes) })}>
+                <option value="m">minutos</option>
+                <option value="h">horas</option>
+              </select>
+            </div>
+          ) : (
+            <div className="row">
+              {s.kind === "weekly" && (
+                <div className="days" role="group" aria-label="Días de la semana">
+                  {[1, 2, 3, 4, 5, 6, 0].map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      className={s.days.includes(d) ? "on" : ""}
+                      aria-pressed={s.days.includes(d)}
+                      title={DAY_NAMES[d]}
+                      onClick={() => set({ days: s.days.includes(d) ? s.days.filter((x) => x !== d) : [...s.days, d] })}
+                    >
+                      {DAYS[d]}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <span>a las</span>
+              <input type="time" className="time-input" value={s.time} onChange={(e) => set({ time: e.target.value })} />
+            </div>
+          )}
+          <span className="field-help">
+            La app tiene que estar abierta, aunque sea en la barra de menús o la bandeja. Si estaba cerrada a la hora prevista, la tarea se ejecuta al abrirla.
+            Las tareas programadas se ejecutan sin vista previa.
+          </span>
+        </>
+      )}
+    </fieldset>
+  );
 }
 
 export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClose: () => void; onSaved: (t: Task) => void }) {
@@ -92,6 +163,8 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
             Una regla por línea, en orden: «- patrón» excluye y «+ patrón» incluye. Ejemplo para copiar solo fotos: «+ *.jpg» y después «- **».
           </span>
         </label>
+
+        <ScheduleEditor value={task.schedule} onChange={(schedule) => setTask({ ...task, schedule })} />
 
         <label className="check">
           <input type="checkbox" checked={task.createEmptyDirs} onChange={(e) => setTask({ ...task, createEmptyDirs: e.target.checked })} />
