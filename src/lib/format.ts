@@ -30,7 +30,8 @@ export function formatDuration(seconds: number | null | undefined): string {
 export function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
   const d = new Date(iso);
-  if (isNaN(d.getTime())) return "—";
+  // Many backends report directories with a placeholder time (year 2000 or earlier).
+  if (isNaN(d.getTime()) || d.getUTCFullYear() <= 2000) return "—";
   return d.toLocaleString("es", { dateStyle: "medium", timeStyle: "short" });
 }
 
