@@ -1,0 +1,107 @@
+//! Every backend operation goes through `dispatch`, so the Tauri command and the
+//! debug HTTP bridge share exactly the same code path.
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use tauri::AppHandle;
+
+use crate::settings::Settings;
+use crate::state::AppState;
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key).and_then(Value::as_str).ok_or_else(|| format!("Falta el parámetro «{key}»"))
+}
+
+fn to_value<T: Serialize>(v: T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Result<Value, String> {
+    let _ = app;
+    match cmd {
+        "status" => to_value(state.daemon.status()),
+        "restart" => to_value(state.daemon.start(&state.settings())?),
+        "rc" => {
+            let method = arg_str(&args, "method")?;
+            let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+            state.daemon.call(method, params)
+        }
+        "logs" => {
+            let since = args.get("since").and_then(Value::as_u64).unwrap_or(0);
+            to_value(state.daemon.logs.lock().unwrap().since(since))
+        }
+        "logs_clear" => {
+            state.daemon.logs.lock().unwrap().clear();
+            Ok(Value::Null)
+        }
+        "settings_get" => to_value(state.settings()),
+        "settings_set" => {
+            let new: Settings = serde_json::from_value(args.get("settings").cloned().unwrap_or_default())
+                .map_err(|e| format!("Ajustes inválidos: {e}"))?;
+            new.save(&state.file("settings.json"))?;
+            *state.settings.write().unwrap() = new.clone();
+            to_value(new)
+        }
+        "remotes" => remotes(state),
+        "local_roots" => to_value(local_roots()),
+        "platform" => Ok(json!({ "os": std::env::consts::OS, "arch": std::env::consts::ARCH })),
+        other => Err(format!("Comando desconocido: {other}")),
+    }
+}
+
+/// Remote names and types only: secrets from `config/dump` never reach the UI.
+fn remotes(state: &AppState) -> Result<Value, String> {
+    let dump = state.daemon.call("config/dump", json!({}))?;
+    let mut out: Vec<Value> = dump
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(name, conf)| {
+                    json!({
+                        "name": name,
+                        "type": conf.get("type").and_then(Value::as_str).unwrap_or(""),
+                        "provider": conf.get("provider").and_then(Value::as_str),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by_key(|v| v["name"].as_str().unwrap_or("").to_lowercase());
+    Ok(Value::Array(out))
+}
+
+#[derive(Serialize)]
+struct LocalRoot {
+    label: String,
+    path: String,
+}
+
+fn local_roots() -> Vec<LocalRoot> {
+    let mut roots = Vec::new();
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    if let Some(h) = home {
+        roots.push(LocalRoot { label: "Carpeta personal".into(), path: h.display().to_string() });
+    }
+    #[cfg(windows)]
+    for letter in b'A'..=b'Z' {
+        let p = format!("{}:\\", letter as char);
+        if std::path::Path::new(&p).exists() {
+            roots.push(LocalRoot { label: format!("Unidad {}:", letter as char), path: p });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        roots.push(LocalRoot { label: "Disco (/)".into(), path: "/".into() });
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || e.path().read_link().is_ok() {
+                    continue; // the boot volume shows up as a symlink to "/"
+                }
+                roots.push(LocalRoot { label: name, path: e.path().display().to_string() });
+            }
+        }
+    }
+    roots
+}
