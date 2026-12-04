@@ -23,6 +23,14 @@ const LOG_LEVELS: { value: LogLevel; label: string }[] = [
   { value: "DEBUG", label: "Depuración (muy detallado)" },
 ];
 
+/** How often the log gets a progress block (like rclone's --stats) while the task runs. */
+const PROGRESS_EVERY: { value: number; label: string }[] = [
+  { value: 0, label: "Solo al final" },
+  { value: 10, label: "Cada 10 segundos" },
+  { value: 60, label: "Cada minuto" },
+  { value: 300, label: "Cada 5 minutos" },
+];
+
 /** Same rule as the backend (tasks.rs): characters not allowed in file names become "_". */
 function safeFileName(s: string): string {
   return s.replace(/[\u0000-\u001f/\\:*?"<>|]/g, "_").trim().replace(/^\.+|\.+$/g, "").trim();
@@ -50,7 +58,7 @@ export function emptyTask(): Task {
     schedule: null,
     lastRun: null,
     oneWay: false,
-    log: { dir: "", file: "", level: "INFO" },
+    log: { dir: "", file: "", level: "INFO", progressEvery: 60 },
   };
 }
 
@@ -74,7 +82,7 @@ function LogEditor({ value, onChange, autoName, onAutoName }: { value: TaskLog; 
           )}
         </div>
       </div>
-      <div className="grid2">
+      <div className="grid3">
         <label className="field">
           <span className="field-label">Nombre del archivo</span>
           <input
@@ -95,9 +103,18 @@ function LogEditor({ value, onChange, autoName, onAutoName }: { value: TaskLog; 
             ))}
           </select>
         </label>
+        <label className="field">
+          <span className="field-label">Progreso</span>
+          <select value={value.progressEvery} onChange={(e) => onChange({ ...value, progressEvery: Number(e.target.value) })}>
+            {PROGRESS_EVERY.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
+          </select>
+        </label>
       </div>
       <span className="field-help">
         Cada ejecución se añade al final del archivo. Con «Información» se apunta cada archivo copiado, movido o borrado.
+        «Progreso» es cada cuánto se escribe el resumen de avance (lo que muestra --progress); el resumen final siempre se escribe.
       </span>
     </fieldset>
   );

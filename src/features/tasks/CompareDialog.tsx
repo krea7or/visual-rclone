@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import { FileText } from "lucide-react";
+import { useEffect, useState } from "react";
+import { FileText, Square } from "lucide-react";
 import { call, errorText, inTauri } from "../../api/backend";
-import { fullPath } from "../../api/rclone";
-import type { CompareList, CompareResult, Task } from "../../api/types";
+import type { CompareList, CompareResult } from "../../api/types";
+import { useApp } from "../../app/store";
 import { Modal } from "../../components/Modal";
-import { plural } from "../../lib/format";
+import { formatDuration, plural } from "../../lib/format";
+import { checkProgressText, jobPercent } from "../transfers/progress";
 
 type Tab = "missingOnDst" | "differ" | "missingOnSrc" | "failed";
 
@@ -79,8 +80,14 @@ function Result({ result, src, dst }: { result: CompareResult; src: string; dst:
         </div>
       )}
       {result.errors.length > 0 && (
-        <div className="callout callout-error">
-          {result.errors.map((e, k) => <div key={k}>{e}</div>)}
+        <div className="callout callout-error compare-errors">
+          {result.errors.slice(0, 3).map((e, k) => <div key={k}>{e}</div>)}
+          {result.errors.length > 3 && (
+            <details>
+              <summary>{plural(result.errors.length - 3, "error más", "errores más")}</summary>
+              {result.errors.slice(3).map((e, k) => <div key={k}>{e}</div>)}
+            </details>
+          )}
         </div>
       )}
       {tab && (
@@ -100,64 +107,101 @@ function Result({ result, src, dst }: { result: CompareResult; src: string; dst:
 }
 
 interface Props {
-  task: Task;
+  /** The background job running (or that ran) the comparison. */
+  jobUid: string;
   onClose: () => void;
-  /** Called when the comparison ends, so the task list can show the new last run. */
-  onDone?: () => void;
 }
 
-/** Runs a compare task and shows what it found. The run is also written to the task's log. */
-export function CompareDialog({ task, onClose, onDone }: Props) {
+/**
+ * Shows a comparison while it runs and what it found. The comparison is a background
+ * job: closing this window leaves it running, and Transferencias can reopen it.
+ */
+export function CompareDialog({ jobUid, onClose }: Props) {
+  const { jobs, refreshJobs, toast } = useApp();
+  const job = jobs.find((j) => j.uid === jobUid);
   const [result, setResult] = useState<CompareResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const done = useRef(onDone);
-  done.current = onDone;
+  const [resultError, setResultError] = useState<string | null>(null);
 
+  // A job started a moment ago may not be in the list yet.
   useEffect(() => {
+    if (!job) refreshJobs();
+  }, [job, refreshJobs]);
+
+  const finished = job?.finished ?? false;
+  const hasResult = job?.hasResult ?? false;
+  useEffect(() => {
+    if (!finished || !hasResult) return;
     let live = true;
-    const token = Math.random().toString(36).slice(2);
-    call<CompareResult>("task_compare", { id: task.id, token })
+    call<CompareResult>("job_result", { uid: jobUid })
       .then((r) => live && setResult(r))
-      .catch((e) => live && setError(errorText(e)))
-      .finally(() => live && done.current?.());
+      .catch((e) => live && setResultError(errorText(e)));
     return () => {
       live = false;
-      call("compare_cancel", { token }).catch(() => {});
     };
-  }, [task.id]);
+  }, [finished, hasResult, jobUid]);
 
-  const src = fullPath(task.src.fs, task.src.path);
-  const dst = fullPath(task.dst.fs, task.dst.path);
+  const stop = async () => {
+    try {
+      await call("job_stop", { uid: jobUid });
+      refreshJobs();
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+
+  const s = job?.stats;
+  const p = job ? jobPercent(job) : null;
+  const src = job?.src ?? "";
+  const dst = job?.dst ?? "";
 
   return (
     <Modal
-      title={`Comparar: ${task.name}`}
+      title={`Comparar: ${job?.label ?? ""}`}
       onClose={onClose}
       wide
       footer={
         <>
-          {task.logPath && inTauri && (
-            <button className="btn btn-ghost" onClick={() => call("open_path", { path: task.logPath }).catch(() => {})}>
+          {job?.logPath && inTauri && (
+            <button className="btn btn-ghost" onClick={() => call("open_path", { path: job.logPath }).catch(() => {})}>
               <FileText size={14} /> Abrir registro
             </button>
           )}
           <span className="spacer" />
-          <button className="btn" onClick={onClose}>{result || error ? "Cerrar" : "Cancelar"}</button>
+          {job && !finished && (
+            <button className="btn btn-ghost" onClick={stop}>
+              <Square size={12} /> Detener
+            </button>
+          )}
+          <button className="btn" onClick={onClose}>Cerrar</button>
         </>
       }
     >
-      <p className="muted small compare-paths">
-        <span className="mono">{src}</span> ⟶ <span className="mono">{dst}</span>
-        {" · "}
-        {task.oneWay ? "solo en un sentido" : "en los dos sentidos"}
-      </p>
-      {!result && !error && (
-        <div className="busy">
-          <span className="spinner" aria-hidden="true" />
-          <p>Comparando sin cambiar nada (rclone check)… En carpetas grandes o remotas puede tardar un rato.</p>
+      {src && (
+        <p className="muted small compare-paths">
+          <span className="mono">{src}</span> ⟶ <span className="mono">{dst}</span>
+          {result && (result.oneWay ? " · solo en un sentido" : " · en los dos sentidos")}
+        </p>
+      )}
+      {!finished && (
+        <div className="compare-running">
+          <div className="busy">
+            <span className="spinner" aria-hidden="true" />
+            <p>Comparando sin cambiar nada (rclone check)…</p>
+          </div>
+          <div className={`progress${p == null ? " indeterminate" : ""}`} role="progressbar" aria-valuenow={p ?? undefined} aria-valuemin={0} aria-valuemax={100}>
+            <span style={p == null ? undefined : { width: `${p}%` }} />
+          </div>
+          <div className="job-stats num">
+            <span>{job ? checkProgressText(job) : "Preparando…"}</span>
+            {s?.errors ? <span className="text-warn">{plural(s.errors, "diferencia o error", "diferencias o errores")} hasta ahora</span> : null}
+            <span className="spacer" />
+            {s && <span className="muted">{formatDuration(s.elapsedTime)}</span>}
+          </div>
+          <p className="field-help">Puedes cerrar esta ventana: la comparación sigue en segundo plano y el resultado queda en Transferencias.</p>
         </div>
       )}
-      {error && <div className="callout callout-error">{error}</div>}
+      {finished && !hasResult && job && <div className="callout callout-error">{job.error || "La comparación no terminó."}</div>}
+      {resultError && <div className="callout callout-error">{resultError}</div>}
       {result && <Result result={result} src={src} dst={dst} />}
     </Modal>
   );

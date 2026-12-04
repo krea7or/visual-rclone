@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { CalendarClock, Eye, FileText, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { call, errorText, inTauri } from "../../api/backend";
 import { fullPath } from "../../api/rclone";
-import type { Task } from "../../api/types";
+import type { JobRecord, Task } from "../../api/types";
 import { useApp } from "../../app/store";
 import { formatDate } from "../../lib/format";
 import { CompareDialog } from "./CompareDialog";
@@ -14,7 +14,8 @@ export function TasksPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [editing, setEditing] = useState<Task | null>(null);
   const [preview, setPreview] = useState<{ task: Task; run: boolean } | null>(null);
-  const [comparing, setComparing] = useState<Task | null>(null);
+  /** Uid of the comparison job whose window is open. */
+  const [comparing, setComparing] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -63,8 +64,17 @@ export function TasksPage() {
   };
 
   // Sync and move can delete files: always show what will happen first.
-  // A comparison changes nothing, so it runs right away and shows what it found.
-  const run = (t: Task) => (t.mode === "copy" ? execute(t) : t.mode === "check" ? setComparing(t) : setPreview({ task: t, run: true }));
+  // A comparison changes nothing, so it runs right away in the background and its window follows it.
+  const compare = async (t: Task) => {
+    try {
+      const job = await call<JobRecord>("task_run", { id: t.id });
+      refreshJobs();
+      setComparing(job.uid);
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+  const run = (t: Task) => (t.mode === "copy" ? execute(t) : t.mode === "check" ? compare(t) : setPreview({ task: t, run: true }));
 
   const openLog = async (t: Task) => {
     try {
@@ -158,11 +168,15 @@ export function TasksPage() {
                   <button className="btn btn-sm" onClick={() => run(t)} disabled={disabled || runningTaskIds.has(t.id)}>
                     <Play size={13} /> Ejecutar
                   </button>
-                  {t.mode !== "check" && (
+                  {t.mode !== "check" ? (
                     <button className="btn btn-sm btn-ghost" onClick={() => setPreview({ task: t, run: false })} disabled={disabled}>
                       <Eye size={14} /> Vista previa
                     </button>
-                  )}
+                  ) : runningTaskIds.has(t.id) ? (
+                    <button className="btn btn-sm btn-ghost" onClick={() => setComparing(jobs.find((j) => !j.finished && j.taskId === t.id)?.uid ?? null)}>
+                      <Eye size={14} /> Ver progreso
+                    </button>
+                  ) : null}
                   {inTauri && t.logPath && (
                     <button className="icon-btn" aria-label={`Abrir el registro de ${t.name}`} title={t.logPath} onClick={() => openLog(t)}>
                       <FileText size={15} />
@@ -191,7 +205,7 @@ export function TasksPage() {
           }}
         />
       )}
-      {comparing && <CompareDialog task={comparing} onClose={() => setComparing(null)} onDone={load} />}
+      {comparing && <CompareDialog jobUid={comparing} onClose={() => setComparing(null)} />}
       {preview && (
         <PreviewDialog task={preview.task} onClose={() => setPreview(null)} onRun={preview.run ? () => execute(preview.task) : undefined} />
       )}

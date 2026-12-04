@@ -1,37 +1,14 @@
-//! Compare tasks run from the window: `rclone check` reports what is missing,
-//! different or extra on each side, and the run is also written to the task's log.
-//! Nothing is changed on either side.
+//! Results of compare tasks (`rclone check --combined -`): what is missing,
+//! different or extra on each side. The task runs as a background job (jobs.rs),
+//! which feeds rclone's output here; nothing is changed on either side.
 
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Stdio};
-use std::sync::Mutex;
-
-use crate::rclone::cli_command;
-use crate::settings::Settings;
-use crate::tasklog::{LogTarget, LogWriter, run_level};
-use crate::tasks::Task;
+use std::collections::HashMap;
 
 /// At most this many paths per list reach the UI; the counts are always complete.
 const LIST_LIMIT: usize = 5000;
 /// Per-file reasons ("md5 differ", "sizes differ"…) kept to label the lists.
 const REASON_LIMIT: usize = 4 * LIST_LIMIT;
-
-fn check_args(task: &Task) -> Vec<String> {
-    let mut a = task.cli_args();
-    a.extend(["--combined", "-", "--use-json-log", "--log-level", run_level(&task.log.level), "--stats", "0"].map(String::from));
-    a
-}
-
-pub const CANCELLED: &str = "Comparación cancelada";
-
-/// What a finished comparison found.
-pub struct Outcome {
-    pub result: Value,
-    /// None when everything matched; otherwise a short summary for the task's last run.
-    pub problem: Option<String>,
-}
 
 /// One list of the result: the first `LIST_LIMIT` paths and the real total.
 #[derive(Default)]
@@ -60,7 +37,7 @@ impl Bucket {
 
 /// What `rclone check` wrote to stdout (`--combined -`), one line per file.
 #[derive(Default)]
-struct Combined {
+pub struct Combined {
     missing_on_dst: Bucket,
     missing_on_src: Bucket,
     differ: Bucket,
@@ -69,7 +46,7 @@ struct Combined {
 }
 
 impl Combined {
-    fn add_line(&mut self, line: &str) {
+    pub fn add_line(&mut self, line: &str) {
         // "= path", "+ path"… Note that rclone's "+" means only in the source.
         let Some((sym, path)) = line.split_once(' ') else { return };
         match sym {
@@ -82,14 +59,14 @@ impl Combined {
         }
     }
 
-    fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.matching + self.missing_on_dst.count + self.missing_on_src.count + self.differ.count + self.failed.count
     }
 }
 
 /// What `rclone check` logged on stderr.
 #[derive(Default)]
-struct Log {
+pub struct Log {
     /// Why a given file differs or could not be checked.
     reasons: HashMap<String, String>,
     /// Errors about a whole folder or remote ("directory not found"…).
@@ -100,7 +77,7 @@ struct Log {
 }
 
 impl Log {
-    fn add_line(&mut self, line: &str, v: Option<&Value>) {
+    pub fn add_line(&mut self, line: &str, v: Option<&Value>) {
         let Some(v) = v else {
             if !line.trim().is_empty() {
                 self.other_lines.push(line.to_string());
@@ -146,139 +123,31 @@ fn problem_summary(c: &Combined, log: &Log, one_way: bool) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-pub struct Compares {
-    /// Running comparisons by caller token, so each one can be cancelled on its own.
-    running: Mutex<HashMap<String, Child>>,
-    /// Tokens cancelled before their comparison had started: closing the
-    /// window right away can send the cancel ahead of the run itself.
-    cancelled: Mutex<HashSet<String>>,
-}
-
-impl Compares {
-    pub fn new() -> Self {
-        Self { running: Mutex::new(HashMap::new()), cancelled: Mutex::new(HashSet::new()) }
+/// How a finished comparison went: (success, error for the task's last run, result for the UI).
+/// `exited_ok` is rclone's exit status; it exits with 1 when it finds differences.
+pub fn finish(c: &Combined, log: &Log, one_way: bool, exited_ok: bool) -> Result<(bool, String, Value), String> {
+    if !exited_ok && c.total() == 0 && log.errors.is_empty() {
+        // rclone failed before comparing anything: no result to show.
+        return Err(log.other_lines.last().cloned().unwrap_or_else(|| "rclone no pudo hacer la comparación".into()));
     }
-
-    pub fn run(&self, task: &Task, log: Option<&LogTarget>, token: &str, binary: &str, settings: &Settings) -> Result<Outcome, String> {
-        task.validate()?;
-        if task.mode != "check" {
-            return Err("Esta tarea no es una comparación.".into());
-        }
-        if self.cancelled.lock().unwrap().remove(token) {
-            return Err(CANCELLED.into());
-        }
-        let mut writer = LogWriter::open(log, &format!("{} (check)", task.name))?;
-        let mut cmd = cli_command(binary, settings, &check_args(task));
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("No se pudo ejecutar rclone: {e}"))?;
-        let stdout = child.stdout.take().ok_or("Sin salida de rclone")?;
-        let stderr = child.stderr.take().ok_or("Sin salida de rclone")?;
-        {
-            // Checked under the same lock `cancel` takes, so a cancel can't slip in between.
-            let mut running = self.running.lock().unwrap();
-            if self.cancelled.lock().unwrap().remove(token) {
-                drop(running);
-                let _ = child.kill();
-                let _ = child.wait();
-                writer.finish("Cancelada");
-                return Err(CANCELLED.into());
-            }
-            running.insert(token.to_string(), child);
-        }
-
-        // Both pipes must be drained at once or rclone can block on a full one.
-        let log_reader = std::thread::spawn(move || {
-            let mut log = Log::default();
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let v = serde_json::from_str::<Value>(&line).ok();
-                writer.line(&line, v.as_ref());
-                log.add_line(&line, v.as_ref());
-            }
-            (log, writer)
-        });
-        let mut combined = Combined::default();
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            combined.add_line(&line);
-        }
-        let (log, mut writer) = log_reader.join().map_err(|_| "Error leyendo la salida de rclone")?;
-
-        let child = self.running.lock().unwrap().remove(token);
-        let status = match child {
-            Some(mut c) => c.wait().ok(),
-            None => {
-                writer.finish("Cancelada");
-                return Err(CANCELLED.into());
-            }
-        };
-        if let Some(st) = status {
-            // Exit code 1 just means "differences found"; anything else with no output is a failure.
-            if !st.success() && combined.total() == 0 && log.errors.is_empty() {
-                let detail = log.other_lines.last().cloned().unwrap_or_else(|| format!("rclone terminó con {st}"));
-                writer.finish(&format!("Error: {detail}"));
-                return Err(detail);
-            }
-        }
-
-        let problem = problem_summary(&combined, &log, task.one_way);
-        writer.finish(problem.as_deref().map_or("Todo coincide".to_string(), |p| format!("Diferencias: {p}")).as_str());
-        let r = &log.reasons;
-        let result = json!({
-            "oneWay": task.one_way,
-            "matchCount": combined.matching,
-            "missingOnDst": combined.missing_on_dst.to_json(r),
-            "missingOnSrc": combined.missing_on_src.to_json(r),
-            "differ": combined.differ.to_json(r),
-            "failed": combined.failed.to_json(r),
-            "errors": log.errors,
-            "sizeOnly": log.size_only,
-        });
-        Ok(Outcome { result, problem })
-    }
-
-    pub fn cancel(&self, token: &str) {
-        let mut running = self.running.lock().unwrap();
-        match running.remove(token) {
-            Some(mut c) => {
-                drop(running);
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            None => {
-                let mut cancelled = self.cancelled.lock().unwrap();
-                // Tokens are random and used once; keep the set from growing without end.
-                if cancelled.len() > 100 {
-                    cancelled.clear();
-                }
-                cancelled.insert(token.to_string());
-            }
-        }
-    }
+    let problem = problem_summary(c, log, one_way);
+    let r = &log.reasons;
+    let result = json!({
+        "oneWay": one_way,
+        "matchCount": c.matching,
+        "missingOnDst": c.missing_on_dst.to_json(r),
+        "missingOnSrc": c.missing_on_src.to_json(r),
+        "differ": c.differ.to_json(r),
+        "failed": c.failed.to_json(r),
+        "errors": log.errors,
+        "sizeOnly": log.size_only,
+    });
+    Ok((problem.is_none(), problem.unwrap_or_default(), result))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::tasks::Loc;
-
-    fn task(one_way: bool) -> Task {
-        Task {
-            name: "x".into(),
-            mode: "check".into(),
-            src: Loc { fs: "/Users/ana".into(), path: "Fotos".into() },
-            dst: Loc { fs: "drive:".into(), path: "Fotos".into() },
-            one_way,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn one_way_adds_the_flag() {
-        assert!(!check_args(&task(false)).contains(&"--one-way".to_string()));
-        let a = check_args(&task(true));
-        assert_eq!(&a[..3], ["check", "/Users/ana/Fotos", "drive:Fotos"]);
-        assert!(a.contains(&"--one-way".to_string()) && a.contains(&"--combined".to_string()));
-    }
 
     #[test]
     fn one_way_ignores_extra_files_in_the_summary() {
@@ -290,12 +159,18 @@ mod tests {
     }
 
     #[test]
-    fn cancel_before_start_wins() {
-        let c = Compares::new();
-        c.cancel("tok");
-        let err = c.run(&task(false), None, "tok", "/nonexistent/rclone", &Settings::default()).err();
-        assert_eq!(err.as_deref(), Some(CANCELLED));
-        assert!(c.cancelled.lock().unwrap().is_empty());
+    fn finish_reports_differences_or_failure() {
+        let mut c = Combined::default();
+        let log = Log::default();
+        assert!(finish(&c, &log, false, false).is_err());
+        c.add_line("= a.txt");
+        let (ok, err, r) = finish(&c, &log, true, true).unwrap();
+        assert!(ok && err.is_empty() && r["matchCount"] == 1);
+        c.add_line("+ b.txt");
+        let (ok, err, r) = finish(&c, &log, true, false).unwrap();
+        assert!(!ok);
+        assert_eq!(err, "1 faltan en el destino");
+        assert_eq!(r["missingOnDst"]["items"][0]["path"], "b.txt");
     }
 
     #[test]

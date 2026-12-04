@@ -1,22 +1,19 @@
 import { useEffect, useState } from "react";
-import { Gauge, Square } from "lucide-react";
+import { Eye, Gauge, Square } from "lucide-react";
 import { call, errorText, rc } from "../../api/backend";
 import type { JobRecord } from "../../api/types";
 import { useApp } from "../../app/store";
 import { formatBytes, formatDuration, formatSpeed, plural } from "../../lib/format";
+import { CompareDialog } from "../tasks/CompareDialog";
+import { checkProgressText, jobPercent } from "./progress";
 
 const KIND_LABEL: Record<string, string> = { copy: "Copia", move: "Movimiento", sync: "Sincronización", check: "Comparación" };
 const ORIGIN_LABEL: Record<string, string> = { explorer: "Explorador", task: "Tarea", schedule: "Programada" };
 
-function pct(j: JobRecord): number | null {
-  const s = j.stats;
-  if (!s || !s.totalBytes) return null;
-  return Math.min(100, (s.bytes / s.totalBytes) * 100);
-}
-
-function RunningJob({ job, onStop }: { job: JobRecord; onStop: () => void }) {
+function RunningJob({ job, onStop, onView }: { job: JobRecord; onStop: () => void; onView: () => void }) {
   const s = job.stats;
-  const p = pct(job);
+  const p = jobPercent(job);
+  const isCheck = job.kind === "check";
   return (
     <article className="job">
       <header className="job-head">
@@ -33,36 +30,58 @@ function RunningJob({ job, onStop }: { job: JobRecord; onStop: () => void }) {
           </p>
         </div>
         <span className="tag tag-run">{KIND_LABEL[job.kind] ?? job.kind}</span>
-        <button className="btn btn-sm" onClick={onStop}>
-          <Square size={12} /> Detener
-        </button>
+        <div className="job-actions">
+          {isCheck && (
+            <button className="btn btn-sm btn-ghost" onClick={onView}>
+              <Eye size={13} /> Ver
+            </button>
+          )}
+          <button className="btn btn-sm" onClick={onStop}>
+            <Square size={12} /> Detener
+          </button>
+        </div>
       </header>
-      <div className="progress" role="progressbar" aria-valuenow={p ?? undefined} aria-valuemin={0} aria-valuemax={100}>
-        <span style={{ width: `${p ?? 0}%` }} />
+      <div className={`progress${isCheck && p == null ? " indeterminate" : ""}`} role="progressbar" aria-valuenow={p ?? undefined} aria-valuemin={0} aria-valuemax={100}>
+        <span style={isCheck && p == null ? undefined : { width: `${p ?? 0}%` }} />
       </div>
-      <div className="job-stats num">
-        <span>
-          {formatBytes(s?.bytes ?? 0)}
-          {s?.totalBytes ? ` de ${formatBytes(s.totalBytes)}` : ""}
-          {p != null && ` · ${p.toFixed(0)} %`}
-        </span>
-        <span>{s ? `${s.transfers} de ${s.totalTransfers} archivos` : "Preparando…"}</span>
-        {s?.checks ? <span>{s.checks} comprobados</span> : null}
-        {s?.errors ? <span className="text-danger">{plural(s.errors, "error", "errores")}</span> : null}
-        <span className="spacer" />
-        {s?.eta != null && <span className="muted">quedan {formatDuration(s.eta)}</span>}
-        <span className="flow-speed">{formatSpeed(s?.speed)}</span>
-      </div>
+      {isCheck ? (
+        <div className="job-stats num">
+          <span>
+            {checkProgressText(job)}
+            {p != null && ` · ${p.toFixed(0)} %`}
+          </span>
+          {s?.errors ? <span className="text-warn">{plural(s.errors, "diferencia o error", "diferencias o errores")}</span> : null}
+          <span className="spacer" />
+          {s && <span className="muted">{formatDuration(s.elapsedTime)}</span>}
+        </div>
+      ) : (
+        <div className="job-stats num">
+          <span>
+            {formatBytes(s?.bytes ?? 0)}
+            {s?.totalBytes ? ` de ${formatBytes(s.totalBytes)}` : ""}
+            {p != null && ` · ${p.toFixed(0)} %`}
+          </span>
+          <span>{s ? `${s.transfers} de ${s.totalTransfers} archivos` : "Preparando…"}</span>
+          {s?.checks ? <span>{s.checks} comprobados</span> : null}
+          {s?.errors ? <span className="text-danger">{plural(s.errors, "error", "errores")}</span> : null}
+          <span className="spacer" />
+          {s?.eta != null && <span className="muted">quedan {formatDuration(s.eta)}</span>}
+          <span className="flow-speed">{formatSpeed(s?.speed)}</span>
+        </div>
+      )}
       {s?.transferring && s.transferring.length > 0 && (
-        <ul className="job-files">
-          {s.transferring.slice(0, 6).map((f) => (
-            <li key={f.name}>
-              <span className="mono ellipsis">{f.name}</span>
+        <ul className="job-files" aria-label="Archivos en curso">
+          {s.transferring.map((f) => (
+            <li key={f.name} className="file-row">
+              <span className="mono ellipsis" title={f.name}>{f.name}</span>
+              <span className="progress mini" role="progressbar" aria-valuenow={f.percentage ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                <span style={{ width: `${f.percentage ?? 0}%` }} />
+              </span>
               <span className="num muted">{f.percentage ?? 0} %</span>
               <span className="num muted">{formatSpeed(f.speedAvg ?? f.speed)}</span>
+              <span className="num muted">{f.eta != null ? formatDuration(f.eta) : ""}</span>
             </li>
           ))}
-          {s.transferring.length > 6 && <li className="muted">y {s.transferring.length - 6} más</li>}
         </ul>
       )}
     </article>
@@ -118,13 +137,19 @@ function BandwidthControl() {
 
 export function TransfersPage() {
   const { jobs, refreshJobs, toast, confirm } = useApp();
+  const [viewing, setViewing] = useState<string | null>(null);
   const running = jobs.filter((j) => !j.finished);
   const finished = jobs.filter((j) => j.finished);
 
   const stop = async (j: JobRecord) => {
     const ok = await confirm({
       title: `¿Detener «${j.label}»?`,
-      body: <p>Lo ya transferido se queda en el destino. Podrás repetirlo más tarde; rclone solo copiará lo que falte.</p>,
+      body:
+        j.kind === "check" ? (
+          <p>La comparación no ha cambiado nada; podrás repetirla cuando quieras.</p>
+        ) : (
+          <p>Lo ya transferido se queda en el destino. Podrás repetirlo más tarde; rclone solo copiará lo que falte.</p>
+        ),
       confirmLabel: "Detener",
       danger: true,
     });
@@ -153,7 +178,7 @@ export function TransfersPage() {
       ) : (
         <div className="jobs">
           {running.map((j) => (
-            <RunningJob key={j.uid} job={j} onStop={() => stop(j)} />
+            <RunningJob key={j.uid} job={j} onStop={() => stop(j)} onView={() => setViewing(j.uid)} />
           ))}
         </div>
       )}
@@ -184,15 +209,32 @@ export function TransfersPage() {
                   <td>
                     <strong>{j.label}</strong>
                     {j.dst && <div className="mono muted small">{j.src} ⟶ {j.dst}</div>}
+                    {j.hasResult && (
+                      <button className="btn btn-sm btn-ghost history-action" onClick={() => setViewing(j.uid)}>
+                        <Eye size={13} /> Ver resultado
+                      </button>
+                    )}
                   </td>
                   <td className="muted">{ORIGIN_LABEL[j.origin] ?? j.origin}</td>
                   <td>
-                    {j.success ? <span className="tag tag-ok">Completado</span> : <span className="tag tag-error" title={j.error}>Error</span>}
-                    {!j.success && j.error && <div className="small text-danger error-line">{j.error}</div>}
+                    {j.success ? (
+                      <span className="tag tag-ok">{j.kind === "check" ? "Todo coincide" : "Completado"}</span>
+                    ) : j.hasResult ? (
+                      <span className="tag tag-warn">Con diferencias</span>
+                    ) : (
+                      <span className="tag tag-error" title={j.error}>Error</span>
+                    )}
+                    {!j.success && j.error && <div className={`small error-line ${j.hasResult ? "text-warn" : "text-danger"}`}>{j.error}</div>}
                   </td>
                   <td className="num">
-                    {formatBytes(j.stats?.bytes ?? 0)}
-                    {j.stats?.transfers ? <span className="muted"> · {plural(j.stats.transfers, "archivo", "archivos")}</span> : null}
+                    {j.kind === "check" ? (
+                      <span className="muted">{plural(j.stats?.checks ?? 0, "comprobado", "comprobados")}</span>
+                    ) : (
+                      <>
+                        {formatBytes(j.stats?.bytes ?? 0)}
+                        {j.stats?.transfers ? <span className="muted"> · {plural(j.stats.transfers, "archivo", "archivos")}</span> : null}
+                      </>
+                    )}
                   </td>
                   <td className="num muted">{j.endedAt ? formatDuration((j.endedAt - j.startedAt) / 1000) : "—"}</td>
                   <td className="num muted">{j.endedAt ? new Date(j.endedAt).toLocaleString("es", { dateStyle: "short", timeStyle: "short" }) : "—"}</td>
@@ -202,6 +244,7 @@ export function TransfersPage() {
           </table>
         </>
       )}
+      {viewing && <CompareDialog jobUid={viewing} onClose={() => setViewing(null)} />}
     </section>
   );
 }

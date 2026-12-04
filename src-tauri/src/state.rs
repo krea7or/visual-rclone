@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::compare::Compares;
 use crate::jobs::{JobRecord, Jobs};
 use crate::mounts::Mounts;
 use crate::rclone::{Daemon, LogBuffer, Logs};
@@ -13,7 +12,6 @@ pub struct AppState {
     pub jobs: Jobs,
     pub tasks: Tasks,
     pub mounts: Mounts,
-    pub compares: Compares,
     pub settings: RwLock<Settings>,
     pub config_dir: PathBuf,
     /// Default folder for task logs.
@@ -29,7 +27,6 @@ impl AppState {
             jobs: Jobs::load(config_dir.join("jobs.json")),
             tasks: Tasks::load(config_dir.join("tasks.json")),
             mounts: Mounts::load(config_dir.join("mounts.json")),
-            compares: Compares::new(),
             settings: RwLock::new(settings),
             config_dir,
             log_dir,

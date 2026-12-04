@@ -60,6 +60,10 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
             Ok(Value::Null)
         }
         "job_get" => to_value(state.jobs.get(arg_str(&args, "uid")?)),
+        "job_result" => state
+            .jobs
+            .result(arg_str(&args, "uid")?)
+            .ok_or_else(|| "El resultado ya no está disponible: se guarda hasta que cierras la app. Los detalles están en el registro de la tarea.".to_string()),
         "jobs_list" => {
             let (jobs, summary) = state.jobs.snapshot();
             Ok(json!({ "jobs": jobs, "summary": summary }))
@@ -98,27 +102,6 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
         }
         "task_preview_cancel" => {
             state.tasks.cancel_preview(arg_str(&args, "token")?);
-            Ok(Value::Null)
-        }
-        // ---- Compare tasks, run from the window to show the results ----
-        "task_compare" => {
-            let task = state.tasks.get(arg_str(&args, "id")?)?;
-            let binary = state.daemon.status().binary.ok_or("rclone no está disponible")?;
-            let log = task.log_target(&state.log_dir);
-            let started = crate::jobs::now_ms();
-            let out = state.compares.run(&task, Some(&log), arg_str(&args, "token")?, &binary, &state.settings());
-            let (success, error) = match &out {
-                Ok(o) => (o.problem.is_none(), o.problem.clone().unwrap_or_default()),
-                Err(e) if e == crate::compare::CANCELLED => return Err(e.clone()),
-                Err(e) => (false, e.clone()),
-            };
-            state.tasks.update(&task.id, |t| {
-                t.last_run = Some(crate::tasks::LastRun { at: started, success, error, job_uid: String::new() })
-            });
-            out.map(|o| o.result)
-        }
-        "compare_cancel" => {
-            state.compares.cancel(arg_str(&args, "token")?);
             Ok(Value::Null)
         }
         // ---- Mounts ----

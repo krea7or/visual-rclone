@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 /// rclone log levels, least to most severe, as the UI and rclone name them.
 pub const LEVELS: [&str; 4] = ["DEBUG", "INFO", "NOTICE", "ERROR"];
 
-/// How often the progress block is written while a transfer runs, like rclone's `--stats 1m`.
-const STATS_EVERY: Duration = Duration::from_secs(60);
 
 fn rank(level: &str) -> usize {
     match level.to_ascii_uppercase().as_str() {
@@ -35,11 +33,15 @@ pub fn run_level(level: &str) -> &'static str {
 pub struct LogTarget {
     pub path: PathBuf,
     pub level: String,
+    /// Seconds between progress blocks while the task runs, like rclone's `--stats`.
+    /// 0 writes only the final one.
+    pub progress_every: u64,
 }
 
 pub struct LogWriter {
     file: Option<File>,
     min: usize,
+    progress_every: Option<Duration>,
     pending_stats: Option<String>,
     stats_written: Option<Instant>,
 }
@@ -48,7 +50,7 @@ impl LogWriter {
     /// Opens (appending) the task's log and writes a header for this run.
     /// Without a target, every call is a no-op.
     pub fn open(target: Option<&LogTarget>, header: &str) -> Result<Self, String> {
-        let mut w = Self { file: None, min: 0, pending_stats: None, stats_written: None };
+        let mut w = Self { file: None, min: 0, progress_every: None, pending_stats: None, stats_written: None };
         let Some(t) = target else { return Ok(w) };
         if let Some(dir) = t.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("No se pudo crear la carpeta del registro {}: {e}", dir.display()))?;
@@ -60,6 +62,9 @@ impl LogWriter {
             .map_err(|e| format!("No se pudo abrir el registro {}: {e}", t.path.display()))?;
         w.file = Some(file);
         w.min = rank(&t.level);
+        w.progress_every = (t.progress_every > 0).then(|| Duration::from_secs(t.progress_every));
+        // The first block comes one interval after the start, not right away.
+        w.stats_written = Some(Instant::now());
         w.write(&format!("{} ===== {header} =====\n", now_text()));
         Ok(w)
     }
@@ -80,9 +85,14 @@ impl LogWriter {
         };
         let msg = v.get("msg").and_then(Value::as_str).unwrap_or("");
         if v.get("stats").is_some() {
-            // Progress arrives every second; keep the log at one block a minute plus the last one.
+            // Progress arrives every second; the log keeps one block per interval plus the last one.
             self.pending_stats = Some(format_line(v, "NOTICE", msg));
-            if self.stats_written.is_none_or(|t| t.elapsed() >= STATS_EVERY) {
+            let due = match (self.progress_every, self.stats_written) {
+                (Some(every), Some(t)) => t.elapsed() >= every,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if due {
                 self.flush_stats();
             }
             return;
@@ -152,18 +162,23 @@ mod tests {
     #[test]
     fn filters_by_level_and_appends() {
         let dir = std::env::temp_dir().join(format!("vr-log-{}", crate::rclone::random_hex(4)));
-        let target = LogTarget { path: dir.join("sub/t.log"), level: "ERROR".into() };
+        let target = LogTarget { path: dir.join("sub/t.log"), level: "ERROR".into(), progress_every: 0 };
         for run in 0..2 {
             let mut w = LogWriter::open(Some(&target), &format!("run {run}")).unwrap();
             let info = json!({"time":"2026-12-03T18:04:26Z","level":"info","msg":"Copied","object":"x"});
             let err = json!({"time":"2026-12-03T18:04:26Z","level":"error","msg":"boom","object":"y"});
+            let stats = json!({"time":"2026-12-03T18:04:27Z","level":"notice","msg":"\nTransferred: 1 / 2\n","stats":{"bytes":1}});
             w.line("", Some(&info));
+            w.line("", Some(&stats));
             w.line("", Some(&err));
+            w.line("", Some(&stats));
             w.finish("fin");
         }
         let text = std::fs::read_to_string(&target.path).unwrap();
         assert!(!text.contains("Copied"));
         assert_eq!(text.matches("y: boom").count(), 2);
+        // Only the final progress block of each run, since progress_every is 0.
+        assert_eq!(text.matches("Transferred: 1 / 2").count(), 2);
         assert!(text.contains("===== run 0 =====") && text.contains("===== run 1 ====="));
         let _ = std::fs::remove_dir_all(dir);
     }

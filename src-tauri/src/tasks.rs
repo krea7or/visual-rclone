@@ -56,11 +56,13 @@ pub struct TaskLog {
     pub file: String,
     /// "DEBUG" | "INFO" | "NOTICE" | "ERROR"
     pub level: String,
+    /// Seconds between progress blocks in the log while the task runs; 0 = only at the end.
+    pub progress_every: u64,
 }
 
 impl Default for TaskLog {
     fn default() -> Self {
-        Self { dir: String::new(), file: String::new(), level: "INFO".into() }
+        Self { dir: String::new(), file: String::new(), level: "INFO".into(), progress_every: 60 }
     }
 }
 
@@ -171,12 +173,17 @@ impl Task {
     }
 
     pub fn log_target(&self, default_dir: &Path) -> LogTarget {
-        LogTarget { path: self.log_path(default_dir), level: self.log.level.clone() }
+        LogTarget { path: self.log_path(default_dir), level: self.log.level.clone(), progress_every: self.log.progress_every }
     }
 
-    /// Arguments for a real run: the command plus JSON logs and progress once a second.
+    /// Arguments for a real run: the command plus JSON logs and progress once a second
+    /// (what `--progress` shows, in a form the app can read). Comparisons also list
+    /// every file on stdout so the app can show the result.
     pub fn run_args(&self) -> Vec<String> {
         let mut a = self.cli_args();
+        if self.mode == "check" {
+            a.extend(["--combined", "-"].map(String::from));
+        }
         a.extend(["--use-json-log", "--log-level", run_level(&self.log.level), "--stats", "1s", "--stats-log-level", "NOTICE"].map(String::from));
         a
     }
@@ -192,6 +199,7 @@ impl Task {
             dst: Some(self.dst.full()),
             args: self.run_args(),
             log: Some(self.log_target(default_log_dir)),
+            compare: (self.mode == "check").then_some(self.one_way),
         }
     }
 
@@ -436,7 +444,7 @@ mod tests {
         let mut t = task("sync", "/Users/ana", "Fotos");
         let def = Path::new("/logs");
         assert_eq!(t.log_path(def), Path::new("/logs/Fotos-sincronizar.log"));
-        t.log = TaskLog { dir: "/tmp/x".into(), file: "mio.log".into(), level: "DEBUG".into() };
+        t.log = TaskLog { dir: "/tmp/x".into(), file: "mio.log".into(), level: "DEBUG".into(), progress_every: 10 };
         assert_eq!(t.log_path(def), Path::new("/tmp/x/mio.log"));
         assert!(t.validate().is_ok());
         t.log.file = "sub/mio.log".into();
@@ -456,6 +464,7 @@ mod tests {
         assert_eq!(t.cli_args(), ["check", "/Users/ana/Fotos", "b:", "--one-way"]);
         t.log.level = "ERROR".into();
         let a = t.run_args();
+        assert_eq!(&a[4..6], ["--combined", "-"]);
         let i = a.iter().position(|x| x == "--log-level").unwrap();
         assert_eq!(a[i + 1], "NOTICE");
     }

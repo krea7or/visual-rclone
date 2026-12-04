@@ -55,6 +55,8 @@ export interface CoreStats {
   totalTransfers: number;
   checks: number;
   totalChecks: number;
+  /** Entries listed so far (a comparison's total grows while it lists). */
+  listed?: number;
   deletes: number;
   renames: number;
   elapsedTime: number;
@@ -74,6 +76,8 @@ export interface JobRecord {
   /** Runs as its own rclone process (tasks). */
   process?: boolean;
   logPath?: string | null;
+  /** A compare result can be fetched with job_result while the app stays open. */
+  hasResult?: boolean;
   startedAt: number;
   endedAt: number | null;
   finished: boolean;
@@ -99,6 +103,8 @@ export interface TaskLog {
   dir: string;
   file: string;
   level: LogLevel;
+  /** Seconds between progress blocks in the log while the task runs; 0 = only at the end. */
+  progressEvery: number;
 }
 
 export interface TaskLocation {

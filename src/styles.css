@@ -407,3 +407,19 @@ th.col-size .th-btn { text-align: right; }
 .compare-paths { margin: 0 0 12px; }
 .log-settings { padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--panel-2); gap: 12px; margin: 0; }
 .log-settings .grid2 { display: grid; grid-template-columns: 1fr 220px; gap: 12px; }
+.compare-running { display: flex; flex-direction: column; gap: 10px; }
+.compare-running .busy { padding: 8px 0; }
+.log-settings .grid3 { display: grid; grid-template-columns: 1fr 190px 170px; gap: 12px; }
+.job-files { max-height: 240px; overflow: auto; }
+.job-files li.file-row { grid-template-columns: 1fr 110px 44px 80px 60px; align-items: center; }
+.progress.mini { height: 4px; }
+.job-actions { display: flex; gap: 6px; align-items: center; }
+.history-action { margin-top: 4px; padding-left: 0; }
+/* No total yet (a comparison against missing files): a moving band instead of a fill. */
+.progress.indeterminate > span { width: 30%; animation: progress-slide 1.4s ease-in-out infinite; }
+@keyframes progress-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) { .progress.indeterminate > span { animation: none; width: 100%; opacity: 0.35; } }
+.compare-errors { font-size: 12.5px; word-break: break-word; }
+.compare-errors details { margin-top: 6px; }
+.compare-errors details > div { margin-top: 2px; }
+.compare-errors summary { cursor: pointer; }
