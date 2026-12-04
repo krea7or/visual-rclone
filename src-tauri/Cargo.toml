@@ -33,8 +33,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.release]
-codegen-units = 1
-lto = true
+# Thin LTO with the default codegen units: builds several times faster than full LTO
+# with one unit, and the difference in speed or size is negligible for this app
+# (the large binary in the installer is rclone).
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true

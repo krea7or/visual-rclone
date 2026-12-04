@@ -2,10 +2,18 @@ name: Release
 
 # Builds the macOS (.dmg, Apple Silicon and Intel) and Windows (.msi / .exe) installers,
 # each with the official rclone binary inside, and attaches them to a draft GitHub release.
+#
+# Started by hand from main (Actions tab, or `gh workflow run release.yml -f version=X.Y.Z`)
+# rather than by pushing a tag: GitHub scopes caches to the ref that saved them and a tag
+# can't read another tag's caches, so tag builds always compiled from scratch. Run from main,
+# every release reuses the previous one's Rust cache. The tag vX.Y.Z is created when the
+# draft release is published.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Versión a publicar, igual que en package.json (p. ej. 0.2.3)"
+        required: true
 
 permissions:
   contents: write
@@ -17,11 +25,33 @@ jobs:
     outputs:
       id: ${{ steps.draft.outputs.id }}
     steps:
+      - uses: actions/checkout@v4
+      # Fail early instead of building installers whose name and version disagree with the tag.
+      - name: Check the version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Lanza la release desde main: así reutiliza la caché de la anterior."; exit 1
+          fi
+          for f in package.json src-tauri/tauri.conf.json; do
+            v=$(node -p "require('./$f').version")
+            if [ "$v" != "$VERSION" ]; then echo "::error::$f tiene la versión $v, no $VERSION."; exit 1; fi
+          done
+          if ! grep -q "^version = \"$VERSION\"" src-tauri/Cargo.toml; then
+            echo "::error::src-tauri/Cargo.toml no tiene la versión $VERSION."; exit 1
+          fi
+          if gh release view "v$VERSION" --repo "$REPO" --json isDraft --jq '.isDraft' 2>/dev/null | grep -q false; then
+            echo "::error::La release v$VERSION ya está publicada."; exit 1
+          fi
       - id: draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v0.0.0-build{0}', github.run_number) }}
+          TAG: v${{ inputs.version }}
         run: |
           # Reuse a draft left by an earlier run of this tag.
           id=$(gh api "repos/$REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -n1)
@@ -62,6 +92,8 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          # One cache per target: both macOS builds otherwise share a key and overwrite each other.
+          key: ${{ matrix.target }}
       - run: npm ci
       - name: Fetch and verify rclone
         run: node scripts/fetch-rclone.mjs ${{ matrix.target }}

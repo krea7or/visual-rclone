@@ -103,9 +103,18 @@ npm run package
 
 Para una prueba rápida con el rclone que ya tienes instalado: `npm run fetch-rclone -- --local`.
 
-En GitHub, el flujo `.github/workflows/release.yml` compila al publicar una etiqueta `v*`:
-`.dmg` para Apple Silicon e Intel, y `.msi` y `.exe` para Windows. Los adjunta a un borrador de
-release. Sin certificados, los instaladores no van firmados: macOS pedirá abrirlos con clic
+En GitHub, el flujo `.github/workflows/release.yml` compila `.dmg` para Apple Silicon e Intel, y
+`.msi` y `.exe` para Windows, y los adjunta a un borrador de release. Se lanza a mano desde `main`
+con la versión, que debe coincidir con la de `package.json`, `src-tauri/tauri.conf.json` y
+`src-tauri/Cargo.toml`:
+
+```bash
+gh workflow run release.yml -f version=0.2.3
+```
+
+(o desde la pestaña Actions → Release → Run workflow). Al publicar el borrador se crea la etiqueta
+`v0.2.3`. Lanzarlo desde `main`, y no con una etiqueta, permite reutilizar la caché de Rust de la
+release anterior: GitHub no comparte cachés entre etiquetas. Sin certificados, los instaladores no van firmados: macOS pedirá abrirlos con clic
 derecho → Abrir y Windows mostrará SmartScreen. Para firmarlos, define los secretos indicados en
 el flujo.
 
