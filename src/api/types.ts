@@ -71,6 +71,9 @@ export interface JobRecord {
   src: string | null;
   dst: string | null;
   dryRun: boolean;
+  /** Runs as its own rclone process (tasks). */
+  process?: boolean;
+  logPath?: string | null;
   startedAt: number;
   endedAt: number | null;
   finished: boolean;
@@ -87,7 +90,16 @@ export interface JobsSummary {
   eta: number | null;
 }
 
-export type TaskMode = "copy" | "sync" | "move";
+export type TaskMode = "copy" | "sync" | "move" | "check";
+
+export type LogLevel = "DEBUG" | "INFO" | "NOTICE" | "ERROR";
+
+/** Where each run of a task writes its log. Empty dir/file mean the defaults. */
+export interface TaskLog {
+  dir: string;
+  file: string;
+  level: LogLevel;
+}
 
 export interface TaskLocation {
   fs: string;
@@ -123,8 +135,13 @@ export interface Task {
   createEmptyDirs: boolean;
   schedule: Schedule | null;
   lastRun: LastRun | null;
+  /** Compare only: just check that everything in the source is in the destination. */
+  oneWay: boolean;
+  log: TaskLog;
   lastTriggered?: number;
   nextRun?: number | null;
+  /** Output only: full path of the log file. */
+  logPath?: string | null;
 }
 
 export interface PreviewItem {
@@ -144,6 +161,29 @@ export interface Preview {
   moveBytes: number;
   errors: string[];
   truncated: boolean;
+}
+
+export interface CompareItem {
+  path: string;
+  /** Why it differs or could not be checked, e.g. "md5 differ". */
+  reason: string | null;
+}
+
+export interface CompareList {
+  items: CompareItem[];
+  count: number;
+}
+
+export interface CompareResult {
+  oneWay: boolean;
+  matchCount: number;
+  missingOnDst: CompareList;
+  missingOnSrc: CompareList;
+  differ: CompareList;
+  failed: CompareList;
+  errors: string[];
+  /** No hash in common between both sides: only sizes were compared. */
+  sizeOnly: boolean;
 }
 
 export interface SavedMount {

@@ -1,4 +1,5 @@
 mod commands;
+mod compare;
 mod guard;
 mod jobs;
 mod mounts;
@@ -6,6 +7,7 @@ mod rclone;
 mod scheduler;
 mod settings;
 mod state;
+mod tasklog;
 mod tasks;
 mod tray;
 
@@ -94,7 +96,7 @@ fn task_scheduler(app: AppHandle) {
                 continue;
             }
             state.tasks.update(&task.id, |t| t.last_triggered = jobs::now_ms());
-            match state.jobs.start(&state.daemon, task.start_request("schedule")) {
+            match state.start_task(&task, "schedule") {
                 Ok(_) => rclone::app_log(&state.daemon.logs, "APP", format!("Tarea programada iniciada: {}", task.name)),
                 Err(e) => {
                     rclone::app_log(&state.daemon.logs, "ERROR", format!("No se pudo iniciar «{}»: {e}", task.name));
@@ -124,7 +126,9 @@ pub fn run() {
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&config_dir)?;
-            app.manage(AppState::new(config_dir));
+            // Task logs default to ~/Library/Logs/com.visualrclone.app or %LOCALAPPDATA%\com.visualrclone.app\logs.
+            let log_dir = app.path().app_log_dir().unwrap_or_else(|_| config_dir.join("logs"));
+            app.manage(AppState::new(config_dir, log_dir));
 
             // Opened at login: stay in the tray.
             if std::env::args().any(|a| a == "--hidden") {
@@ -163,6 +167,7 @@ pub fn run() {
     app.run(|app, event| match event {
         RunEvent::Exit => {
             if let Some(state) = app.try_state::<AppState>() {
+                state.jobs.kill_processes();
                 state.daemon.stop();
             }
         }

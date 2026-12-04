@@ -1,6 +1,7 @@
-import { useState } from "react";
-import { call, errorText } from "../../api/backend";
-import type { Schedule, ScheduleKind, Task, TaskMode } from "../../api/types";
+import { useEffect, useState } from "react";
+import { FolderOpen } from "lucide-react";
+import { call, errorText, inTauri } from "../../api/backend";
+import type { LogLevel, Schedule, ScheduleKind, Task, TaskLog, TaskMode } from "../../api/types";
 import { useApp } from "../../app/store";
 import { LocationPicker } from "../../components/LocationPicker";
 import { Modal } from "../../components/Modal";
@@ -9,7 +10,32 @@ export const MODE_INFO: Record<TaskMode, { label: string; help: string }> = {
   copy: { label: "Copiar", help: "Copia al destino lo nuevo o cambiado. Nunca borra nada en el destino." },
   sync: { label: "Sincronizar", help: "Deja el destino idéntico al origen: también borra en el destino lo que no está en el origen." },
   move: { label: "Mover", help: "Copia al destino y después borra los archivos del origen." },
+  check: { label: "Comparar", help: "Comprueba si el origen y el destino tienen los mismos archivos. No cambia nada en ninguno de los dos." },
 };
+
+/** The verb used in default log names, e.g. "Fotos-sincronizar.log". */
+const MODE_WORD: Record<TaskMode, string> = { copy: "copiar", sync: "sincronizar", move: "mover", check: "comparar" };
+
+const LOG_LEVELS: { value: LogLevel; label: string }[] = [
+  { value: "ERROR", label: "Solo errores" },
+  { value: "NOTICE", label: "Avisos y errores" },
+  { value: "INFO", label: "Información" },
+  { value: "DEBUG", label: "Depuración (muy detallado)" },
+];
+
+/** Same rule as the backend (tasks.rs): characters not allowed in file names become "_". */
+function safeFileName(s: string): string {
+  return s.replace(/[\u0000-\u001f/\\:*?"<>|]/g, "_").trim().replace(/^\.+|\.+$/g, "").trim();
+}
+
+/** Default log file name: source folder + task type. Must match Task::default_log_name. */
+export function defaultLogName(t: Pick<Task, "src" | "mode">): string {
+  const path = t.src.path.replace(/^\/+|\/+$/g, "");
+  const folder = path ? path.split("/").pop()! : t.src.fs.replace(/[:/\\]+$/, "").split(/[/\\]/).pop()!;
+  // No source chosen yet: a placeholder until there is one.
+  const name = t.src.fs ? safeFileName(folder) || "disco" : "tarea";
+  return `${name}-${MODE_WORD[t.mode]}.log`;
+}
 
 export function emptyTask(): Task {
   return {
@@ -23,7 +49,58 @@ export function emptyTask(): Task {
     createEmptyDirs: true,
     schedule: null,
     lastRun: null,
+    oneWay: false,
+    log: { dir: "", file: "", level: "INFO" },
   };
+}
+
+function LogEditor({ value, onChange, autoName, onAutoName }: { value: TaskLog; onChange: (l: TaskLog) => void; autoName: string; onAutoName: (auto: boolean) => void }) {
+  const pickDir = async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ directory: true, title: "Carpeta del registro", defaultPath: value.dir || undefined });
+    if (typeof r === "string") onChange({ ...value, dir: r });
+  };
+  return (
+    <fieldset className="form log-settings">
+      <legend>Registro</legend>
+      <div className="field">
+        <span className="field-label">Carpeta</span>
+        <div className="input-group">
+          <input className="mono" value={value.dir} spellCheck={false} onChange={(e) => onChange({ ...value, dir: e.target.value })} aria-label="Carpeta del registro" />
+          {inTauri && (
+            <button type="button" className="btn" onClick={pickDir}>
+              <FolderOpen size={15} /> Elegir…
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="grid2">
+        <label className="field">
+          <span className="field-label">Nombre del archivo</span>
+          <input
+            className="mono"
+            value={value.file || autoName}
+            spellCheck={false}
+            onChange={(e) => {
+              onAutoName(e.target.value === "");
+              onChange({ ...value, file: e.target.value });
+            }}
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">Nivel</span>
+          <select value={value.level} onChange={(e) => onChange({ ...value, level: e.target.value as LogLevel })}>
+            {LOG_LEVELS.map((l) => (
+              <option key={l.value} value={l.value}>{l.label}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <span className="field-help">
+        Cada ejecución se añade al final del archivo. Con «Información» se apunta cada archivo copiado, movido o borrado.
+      </span>
+    </fieldset>
+  );
 }
 
 const DEFAULT_SCHEDULE: Schedule = { enabled: true, kind: "daily", everyMinutes: 60, time: "02:00", days: [1, 2, 3, 4, 5] };
@@ -100,6 +177,17 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
   const { toast } = useApp();
   const [task, setTask] = useState<Task>(initial);
   const [filters, setFilters] = useState(initial.filters.join("\n"));
+  // The log name follows the source folder and the task type until the user types their own.
+  const [autoName, setAutoName] = useState(!initial.log.file || initial.log.file === defaultLogName(initial));
+  const logFile = autoName ? defaultLogName(task) : task.log.file;
+
+  // Preselect the app's log folder.
+  useEffect(() => {
+    if (initial.log.dir) return;
+    call<string>("task_log_dir")
+      .then((dir) => setTask((t) => (t.log.dir ? t : { ...t, log: { ...t.log, dir } })))
+      .catch(() => {});
+  }, [initial.log.dir]);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -108,7 +196,7 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
     setSaving(true);
     try {
       const saved = await call<Task>("task_save", {
-        task: { ...task, filters: filters.split("\n").map((l) => l.trim()).filter(Boolean) },
+        task: { ...task, filters: filters.split("\n").map((l) => l.trim()).filter(Boolean), log: { ...task.log, file: logFile } },
       });
       toast(initial.id ? "Tarea guardada" : `Tarea «${saved.name}» creada`, "ok");
       onSaved(saved);
@@ -150,11 +238,29 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
               </button>
             ))}
           </div>
-          <span className={`field-help${task.mode !== "copy" ? " text-warn" : ""}`}>{MODE_INFO[task.mode].help}</span>
+          <span className={`field-help${task.mode === "sync" || task.mode === "move" ? " text-warn" : ""}`}>{MODE_INFO[task.mode].help}</span>
         </div>
 
         <LocationPicker label="Origen" value={task.src} onChange={(src) => setTask({ ...task, src })} />
         <LocationPicker label="Destino" value={task.dst} onChange={(dst) => setTask({ ...task, dst })} />
+
+        {task.mode === "check" && (
+          <div className="field">
+            <span className="field-label">Cómo comparar</span>
+            <div className="segmented">
+              {([false, true] as const).map((ow) => (
+                <button key={String(ow)} type="button" className={task.oneWay === ow ? "on" : ""} aria-pressed={task.oneWay === ow} onClick={() => setTask({ ...task, oneWay: ow })}>
+                  {ow ? "Solo en un sentido" : "En los dos sentidos"}
+                </button>
+              ))}
+            </div>
+            <span className="field-help">
+              {task.oneWay
+                ? "Comprueba solo que todo lo del origen ya está en el destino. Lo que haya de más en el destino no cuenta."
+                : "Busca lo que falta en cada carpeta y los archivos que son distintos."}
+            </span>
+          </div>
+        )}
 
         <label className="field">
           <span className="field-label">Filtros</span>
@@ -166,6 +272,10 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
 
         <ScheduleEditor value={task.schedule} onChange={(schedule) => setTask({ ...task, schedule })} />
 
+        <LogEditor value={{ ...task.log, file: logFile }} autoName={defaultLogName(task)} onAutoName={setAutoName} onChange={(log) => setTask({ ...task, log })} />
+
+        {task.mode !== "check" && (
+        <>
         <label className="check">
           <input type="checkbox" checked={task.createEmptyDirs} onChange={(e) => setTask({ ...task, createEmptyDirs: e.target.checked })} />
           <span>Crear también las carpetas vacías</span>
@@ -177,6 +287,8 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
             <span className="field-help block">Más fiable pero más lento; útil si las fechas no se conservan.</span>
           </span>
         </label>
+        </>
+        )}
       </div>
     </Modal>
   );

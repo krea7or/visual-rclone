@@ -92,8 +92,9 @@ fn on_menu(app: &AppHandle, id: &str) {
         _ if id.starts_with("task:") => {
             let task_id = &id[5..];
             let Ok(task) = state.tasks.get(task_id) else { return };
-            if task.mode == "copy" {
-                if let Err(e) = state.jobs.start(&state.daemon, task.start_request("task")) {
+            // Copying and comparing never delete anything: run them straight away.
+            if task.mode == "copy" || task.mode == "check" {
+                if let Err(e) = state.start_task(&task, "task") {
                     crate::rclone::app_log(&state.daemon.logs, "ERROR", format!("{}: {e}", task.name));
                 }
                 refresh(app);

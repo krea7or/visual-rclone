@@ -70,7 +70,8 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
         }
 
         // ---- Tasks ----
-        "tasks_list" => to_value(state.tasks.all_with_next_run()),
+        "tasks_list" => to_value(state.tasks.all_with_next_run(&state.log_dir)),
+        "task_log_dir" => Ok(json!(state.log_dir.display().to_string())),
         "task_save" => {
             let task: Task = serde_json::from_value(args.get("task").cloned().unwrap_or_default())
                 .map_err(|e| format!("Tarea inválida: {e}"))?;
@@ -85,8 +86,7 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
         }
         "task_run" => {
             let task = state.tasks.get(arg_str(&args, "id")?)?;
-            task.validate()?;
-            to_value(state.jobs.start(&state.daemon, task.start_request("task"))?)
+            to_value(state.start_task(&task, "task")?)
         }
         "task_preview" => {
             let task: Task = match args.get("task") {
@@ -98,6 +98,27 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
         }
         "task_preview_cancel" => {
             state.tasks.cancel_preview(arg_str(&args, "token")?);
+            Ok(Value::Null)
+        }
+        // ---- Compare tasks, run from the window to show the results ----
+        "task_compare" => {
+            let task = state.tasks.get(arg_str(&args, "id")?)?;
+            let binary = state.daemon.status().binary.ok_or("rclone no está disponible")?;
+            let log = task.log_target(&state.log_dir);
+            let started = crate::jobs::now_ms();
+            let out = state.compares.run(&task, Some(&log), arg_str(&args, "token")?, &binary, &state.settings());
+            let (success, error) = match &out {
+                Ok(o) => (o.problem.is_none(), o.problem.clone().unwrap_or_default()),
+                Err(e) if e == crate::compare::CANCELLED => return Err(e.clone()),
+                Err(e) => (false, e.clone()),
+            };
+            state.tasks.update(&task.id, |t| {
+                t.last_run = Some(crate::tasks::LastRun { at: started, success, error, job_uid: String::new() })
+            });
+            out.map(|o| o.result)
+        }
+        "compare_cancel" => {
+            state.compares.cancel(arg_str(&args, "token")?);
             Ok(Value::Null)
         }
         // ---- Mounts ----

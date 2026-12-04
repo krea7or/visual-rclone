@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import { CalendarClock, Eye, Pencil, Play, Plus, Trash2 } from "lucide-react";
+import { CalendarClock, Eye, FileText, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { call, errorText, inTauri } from "../../api/backend";
 import { fullPath } from "../../api/rclone";
 import type { Task } from "../../api/types";
 import { useApp } from "../../app/store";
 import { formatDate } from "../../lib/format";
+import { CompareDialog } from "./CompareDialog";
 import { PreviewDialog } from "./PreviewDialog";
 import { MODE_INFO, TaskEditor, emptyTask } from "./TaskEditor";
 
@@ -13,6 +14,7 @@ export function TasksPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [editing, setEditing] = useState<Task | null>(null);
   const [preview, setPreview] = useState<{ task: Task; run: boolean } | null>(null);
+  const [comparing, setComparing] = useState<Task | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -61,7 +63,16 @@ export function TasksPage() {
   };
 
   // Sync and move can delete files: always show what will happen first.
-  const run = (t: Task) => (t.mode === "copy" ? execute(t) : setPreview({ task: t, run: true }));
+  // A comparison changes nothing, so it runs right away and shows what it found.
+  const run = (t: Task) => (t.mode === "copy" ? execute(t) : t.mode === "check" ? setComparing(t) : setPreview({ task: t, run: true }));
+
+  const openLog = async (t: Task) => {
+    try {
+      await call("open_path", { path: t.logPath });
+    } catch {
+      toast("Esta tarea aún no tiene registro: se crea la primera vez que se ejecuta.", "info");
+    }
+  };
 
   const remove = async (t: Task) => {
     const ok = await confirm({
@@ -116,7 +127,8 @@ export function TasksPage() {
                 <td>
                   <strong>{t.name}</strong>
                   <div>
-                    <span className={`tag ${t.mode === "copy" ? "tag-accent" : "tag-warn"}`}>{MODE_INFO[t.mode].label}</span>
+                    <span className={`tag ${t.mode === "copy" || t.mode === "check" ? "tag-accent" : "tag-warn"}`}>{MODE_INFO[t.mode].label}</span>
+                    {t.mode === "check" && t.oneWay && <span className="tag">Un sentido</span>}
                     {t.filters.length > 0 && <span className="tag">{t.filters.length} filtros</span>}
                   </div>
                   {t.schedule?.enabled && t.nextRun && (
@@ -146,9 +158,16 @@ export function TasksPage() {
                   <button className="btn btn-sm" onClick={() => run(t)} disabled={disabled || runningTaskIds.has(t.id)}>
                     <Play size={13} /> Ejecutar
                   </button>
-                  <button className="btn btn-sm btn-ghost" onClick={() => setPreview({ task: t, run: false })} disabled={disabled}>
-                    <Eye size={14} /> Vista previa
-                  </button>
+                  {t.mode !== "check" && (
+                    <button className="btn btn-sm btn-ghost" onClick={() => setPreview({ task: t, run: false })} disabled={disabled}>
+                      <Eye size={14} /> Vista previa
+                    </button>
+                  )}
+                  {inTauri && t.logPath && (
+                    <button className="icon-btn" aria-label={`Abrir el registro de ${t.name}`} title={t.logPath} onClick={() => openLog(t)}>
+                      <FileText size={15} />
+                    </button>
+                  )}
                   <button className="icon-btn" aria-label={`Editar ${t.name}`} title="Editar" onClick={() => setEditing(t)}>
                     <Pencil size={15} />
                   </button>
@@ -172,6 +191,7 @@ export function TasksPage() {
           }}
         />
       )}
+      {comparing && <CompareDialog task={comparing} onClose={() => setComparing(null)} onDone={load} />}
       {preview && (
         <PreviewDialog task={preview.task} onClose={() => setPreview(null)} onRun={preview.run ? () => execute(preview.task) : undefined} />
       )}

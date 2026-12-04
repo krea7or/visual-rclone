@@ -32,5 +32,8 @@
   },
   "config": {
     "rcloneVersion": "1.72.1"
+  },
+  "allowScripts": {
+    "fsevents@2.3.3": true
   }
 }

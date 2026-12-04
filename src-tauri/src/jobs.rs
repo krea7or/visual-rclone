@@ -1,15 +1,21 @@
-//! Registry of the async rclone jobs started by the app (explorer, tasks, scheduler).
-//! rclone numbers every rc call as a job, so we keep our own list with labels,
-//! and a background monitor refreshes progress and final results.
+//! Registry of the rclone jobs started by the app (explorer, tasks, scheduler).
+//! Explorer operations are async rc jobs in the shared `rclone rcd`: rclone numbers
+//! them, so we keep our own list with labels, and a background monitor refreshes
+//! progress and final results. Tasks run as their own `rclone` process instead, so
+//! each one can write its own log; a thread per process reads its progress.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::rclone::{Daemon, app_log, random_hex};
-use crate::settings::{read_json, write_json};
+use crate::rclone::{Daemon, app_log, cli_command, random_hex};
+use crate::settings::{Settings, read_json, write_json};
+use crate::tasklog::{LogTarget, LogWriter};
 
 const MAX_HISTORY: usize = 200;
 
@@ -26,6 +32,10 @@ pub struct JobRecord {
     pub src: Option<String>,
     pub dst: Option<String>,
     pub dry_run: bool,
+    /// Runs as its own rclone process (tasks) rather than as a job of the rcd.
+    pub process: bool,
+    /// Log file written by this run, if any.
+    pub log_path: Option<String>,
     pub started_at: u64,
     pub ended_at: Option<u64>,
     pub finished: bool,
@@ -62,9 +72,27 @@ pub struct StartJob {
     pub dst: Option<String>,
 }
 
+/// A task run as a separate `rclone` process.
+#[derive(Debug, Clone)]
+pub struct ProcessJob {
+    pub label: String,
+    pub kind: String,
+    pub origin: String,
+    pub task_id: Option<String>,
+    pub src: Option<String>,
+    pub dst: Option<String>,
+    /// rclone arguments, which must include `--use-json-log` and `--stats`.
+    pub args: Vec<String>,
+    pub log: Option<LogTarget>,
+}
+
 pub struct Jobs {
-    list: Mutex<Vec<JobRecord>>,
+    list: Arc<Mutex<Vec<JobRecord>>>,
     file: PathBuf,
+    /// Running task processes by job uid.
+    procs: Arc<Mutex<HashMap<String, Child>>>,
+    /// Process jobs that ended since the last `poll`.
+    ended: Arc<Mutex<Vec<JobRecord>>>,
 }
 
 pub fn now_ms() -> u64 {
@@ -83,7 +111,12 @@ impl Jobs {
             j.success = false;
             j.error = "La app se cerró antes de que terminara".into();
         }
-        Self { list: Mutex::new(list), file }
+        Self {
+            list: Arc::new(Mutex::new(list)),
+            file,
+            procs: Arc::new(Mutex::new(HashMap::new())),
+            ended: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     fn persist(&self, list: &[JobRecord]) {
@@ -122,13 +155,106 @@ impl Jobs {
         Ok(rec)
     }
 
+    /// Starts a task as its own rclone process. Progress comes from the JSON stats
+    /// lines on stderr; everything else goes to the task's log file.
+    pub fn start_process(&self, daemon: &Daemon, binary: &str, settings: &Settings, req: ProcessJob) -> Result<JobRecord, String> {
+        let mut log = LogWriter::open(req.log.as_ref(), &format!("{} ({})", req.label, req.kind))?;
+        let mut cmd = cli_command(binary, settings, &req.args);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("No se pudo ejecutar rclone: {e}"))?;
+        let stderr = child.stderr.take().ok_or("Sin salida de rclone")?;
+        let rec = JobRecord {
+            uid: random_hex(8),
+            label: req.label,
+            kind: req.kind,
+            origin: req.origin,
+            task_id: req.task_id,
+            src: req.src,
+            dst: req.dst,
+            process: true,
+            log_path: req.log.as_ref().map(|l| l.path.display().to_string()),
+            started_at: now_ms(),
+            ..Default::default()
+        };
+        app_log(&daemon.logs, "APP", format!("Tarea iniciada: {}", rec.label));
+        {
+            let mut list = self.list.lock().unwrap();
+            list.insert(0, rec.clone());
+            list.truncate(MAX_HISTORY);
+        }
+        self.procs.lock().unwrap().insert(rec.uid.clone(), child);
+
+        let (list, procs, ended, uid) = (self.list.clone(), self.procs.clone(), self.ended.clone(), rec.uid.clone());
+        std::thread::spawn(move || {
+            let mut summary: Option<String> = None;
+            let mut last_error: Option<String> = None;
+            let mut last_plain: Option<String> = None;
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let v = serde_json::from_str::<Value>(&line).ok();
+                log.line(&line, v.as_ref());
+                let Some(v) = v else {
+                    if !line.trim().is_empty() {
+                        last_plain = Some(line);
+                    }
+                    continue;
+                };
+                if let Some(stats) = v.get("stats") {
+                    if let Some(rec) = list.lock().unwrap().iter_mut().find(|j| j.uid == uid) {
+                        rec.stats = Some(stats.clone());
+                    }
+                    continue;
+                }
+                let msg = v.get("msg").and_then(Value::as_str).unwrap_or("").to_string();
+                let level = v.get("level").and_then(Value::as_str).unwrap_or("");
+                if msg.starts_with("Failed to") {
+                    summary = Some(msg);
+                } else if level == "error" || level == "critical" {
+                    let object = v.get("object").and_then(Value::as_str).unwrap_or("");
+                    last_error = Some(if object.is_empty() { msg } else { format!("{object}: {msg}") });
+                }
+            }
+            // Stopped from the app: `stop` already took the child out of the map.
+            let status = procs.lock().unwrap().remove(&uid).map(|mut c| c.wait());
+            let (success, error) = match status {
+                None => (false, "Detenido".to_string()),
+                Some(Ok(st)) if st.success() => (true, String::new()),
+                Some(Ok(st)) => (false, summary.or(last_error).or(last_plain).unwrap_or_else(|| format!("rclone terminó con {st}"))),
+                Some(Err(e)) => (false, e.to_string()),
+            };
+            log.finish(if success { "Terminado correctamente".into() } else { format!("Error: {error}") }.as_str());
+            let mut list = list.lock().unwrap();
+            if let Some(rec) = list.iter_mut().find(|j| j.uid == uid) {
+                rec.finished = true;
+                rec.success = success;
+                rec.error = error;
+                rec.ended_at = Some(now_ms());
+                ended.lock().unwrap().push(rec.clone());
+            }
+        });
+        Ok(rec)
+    }
+
+    /// Stops every task process, e.g. when the app quits.
+    pub fn kill_processes(&self) {
+        let children: Vec<Child> = self.procs.lock().unwrap().drain().map(|(_, c)| c).collect();
+        for mut c in children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
     pub fn stop(&self, daemon: &Daemon, uid: &str) -> Result<(), String> {
+        if let Some(mut c) = self.procs.lock().unwrap().remove(uid) {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Ok(());
+        }
         let jobid = self
             .list
             .lock()
             .unwrap()
             .iter()
-            .find(|j| j.uid == uid && !j.finished)
+            .find(|j| j.uid == uid && !j.finished && !j.process)
             .map(|j| j.jobid)
             .ok_or("Ese trabajo ya terminó")?;
         daemon.call("job/stop", json!({ "jobid": jobid }))?;
@@ -168,11 +294,12 @@ impl Jobs {
         self.persist(&list);
     }
 
-    /// Marks running jobs as failed, e.g. when rclone is restarted.
+    /// Marks running rcd jobs as failed, e.g. when rclone is restarted.
+    /// Task processes are independent of the rcd and keep going.
     pub fn abandon_running(&self, reason: &str) {
         let mut list = self.list.lock().unwrap();
         let mut changed = false;
-        for j in list.iter_mut().filter(|j| !j.finished) {
+        for j in list.iter_mut().filter(|j| !j.finished && !j.process) {
             j.finished = true;
             j.success = false;
             j.error = reason.into();
@@ -186,18 +313,16 @@ impl Jobs {
 
     /// One monitor pass: refresh stats and detect finished jobs. Returns the jobs that just finished.
     pub fn poll(&self, daemon: &Daemon) -> Vec<JobRecord> {
+        let mut just_finished: Vec<JobRecord> = std::mem::take(&mut *self.ended.lock().unwrap());
         let running: Vec<(String, u64)> = self
             .list
             .lock()
             .unwrap()
             .iter()
-            .filter(|j| !j.finished)
+            .filter(|j| !j.finished && !j.process)
             .map(|j| (j.uid.clone(), j.jobid))
             .collect();
-        if running.is_empty() || !daemon.is_running() {
-            return vec![];
-        }
-        let mut just_finished = vec![];
+        let running = if daemon.is_running() { running } else { vec![] };
         for (uid, jobid) in running {
             let status = daemon.call_timeout("job/status", json!({ "jobid": jobid }), Duration::from_secs(5));
             let stats = daemon

@@ -4,14 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 
-use crate::jobs::{JobRecord, StartJob, now_ms};
+use crate::jobs::{JobRecord, ProcessJob, now_ms};
 use crate::scheduler::{self, Schedule};
-use crate::rclone::{hide_console, random_hex};
+use crate::rclone::{cli_command, random_hex};
 use crate::settings::{Settings, read_json, write_json};
+use crate::tasklog::{LEVELS, LogTarget, run_level};
 
 const PREVIEW_LIMIT: usize = 5000;
 
@@ -46,12 +47,48 @@ pub struct LastRun {
     pub job_uid: String,
 }
 
+/// Where each run of a task writes its log. Empty `dir` or `file` mean the defaults:
+/// the app's log folder and a name made from the source folder and the task type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskLog {
+    pub dir: String,
+    pub file: String,
+    /// "DEBUG" | "INFO" | "NOTICE" | "ERROR"
+    pub level: String,
+}
+
+impl Default for TaskLog {
+    fn default() -> Self {
+        Self { dir: String::new(), file: String::new(), level: "INFO".into() }
+    }
+}
+
+/// The verb used in log file names: "Fotos-sincronizar.log".
+fn mode_word(mode: &str) -> &'static str {
+    match mode {
+        "sync" => "sincronizar",
+        "move" => "mover",
+        "check" => "comparar",
+        _ => "copiar",
+    }
+}
+
+/// Makes a string safe as a file name on macOS and Windows.
+fn safe_file_name(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '_' } else { c })
+        .collect();
+    cleaned.trim().trim_matches('.').trim().to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Task {
     pub id: String,
     pub name: String,
-    /// "copy" | "sync" | "move"
+    /// "copy" | "sync" | "move" | "check"
     pub mode: String,
     pub src: Loc,
     pub dst: Loc,
@@ -59,6 +96,9 @@ pub struct Task {
     pub filters: Vec<String>,
     pub checksum: bool,
     pub create_empty_dirs: bool,
+    /// Compare only: just check that everything in the source is in the destination.
+    pub one_way: bool,
+    pub log: TaskLog,
     pub schedule: Option<Schedule>,
     pub last_run: Option<LastRun>,
     /// When the scheduler last started it (ms). Also set when a schedule is created,
@@ -67,6 +107,9 @@ pub struct Task {
     /// Output only: next scheduled start (ms).
     #[serde(skip_deserializing)]
     pub next_run: Option<u64>,
+    /// Output only: full path of the log file.
+    #[serde(skip_deserializing)]
+    pub log_path: Option<String>,
 }
 
 impl Task {
@@ -74,7 +117,7 @@ impl Task {
         if self.name.trim().is_empty() {
             return Err("La tarea necesita un nombre.".into());
         }
-        if !matches!(self.mode.as_str(), "copy" | "sync" | "move") {
+        if !matches!(self.mode.as_str(), "copy" | "sync" | "move" | "check") {
             return Err(format!("Modo desconocido: {}", self.mode));
         }
         if self.src.fs.is_empty() || self.dst.fs.is_empty() {
@@ -85,6 +128,13 @@ impl Task {
         }
         if let Some(s) = &self.schedule {
             s.validate()?;
+        }
+        if !LEVELS.contains(&self.log.level.as_str()) {
+            return Err(format!("Nivel de registro desconocido: {}", self.log.level));
+        }
+        let file = self.log.file.trim();
+        if file.contains('/') || file.contains('\\') || (!file.is_empty() && safe_file_name(file).is_empty()) {
+            return Err("El nombre del archivo de registro no puede llevar carpetas: elige la carpeta aparte.".into());
         }
         for f in &self.filters {
             let f = f.trim();
@@ -99,41 +149,64 @@ impl Task {
         self.filters.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect()
     }
 
-    /// The rc call that runs this task.
-    pub fn start_request(&self, origin: &str) -> StartJob {
-        let mut params = json!({
-            "srcFs": self.src.full(),
-            "dstFs": self.dst.full(),
-            "createEmptySrcDirs": self.create_empty_dirs,
-        });
-        if self.mode == "move" {
-            params["deleteEmptySrcDirs"] = json!(true);
-        }
-        let rules = self.rules();
-        if !rules.is_empty() {
-            params["_filter"] = json!({ "FilterRule": rules });
-        }
-        if self.checksum {
-            params["_config"] = json!({ "CheckSum": true });
-        }
-        StartJob {
+    /// Default log file name: source folder + task type, e.g. "Fotos-sincronizar.log".
+    pub fn default_log_name(&self) -> String {
+        let path = self.src.path.trim_matches('/');
+        let folder = if path.is_empty() {
+            let fs = self.src.fs.trim_end_matches([':', '/', '\\']);
+            fs.rsplit(['/', '\\']).next().unwrap_or("").to_string()
+        } else {
+            path.rsplit('/').next().unwrap_or("").to_string()
+        };
+        let folder = safe_file_name(&folder);
+        let folder = if folder.is_empty() { "disco".to_string() } else { folder };
+        format!("{folder}-{}.log", mode_word(&self.mode))
+    }
+
+    pub fn log_path(&self, default_dir: &Path) -> PathBuf {
+        let dir = self.log.dir.trim();
+        let dir = if dir.is_empty() { default_dir.to_path_buf() } else { PathBuf::from(dir) };
+        let file = safe_file_name(self.log.file.trim());
+        dir.join(if file.is_empty() { self.default_log_name() } else { file })
+    }
+
+    pub fn log_target(&self, default_dir: &Path) -> LogTarget {
+        LogTarget { path: self.log_path(default_dir), level: self.log.level.clone() }
+    }
+
+    /// Arguments for a real run: the command plus JSON logs and progress once a second.
+    pub fn run_args(&self) -> Vec<String> {
+        let mut a = self.cli_args();
+        a.extend(["--use-json-log", "--log-level", run_level(&self.log.level), "--stats", "1s", "--stats-log-level", "NOTICE"].map(String::from));
+        a
+    }
+
+    /// The background rclone process that runs this task and writes its log.
+    pub fn process_job(&self, origin: &str, default_log_dir: &Path) -> ProcessJob {
+        ProcessJob {
             label: self.name.clone(),
             kind: self.mode.clone(),
-            method: format!("sync/{}", self.mode),
-            params,
-            origin: Some(origin.into()),
+            origin: origin.into(),
             task_id: Some(self.id.clone()),
             src: Some(self.src.full()),
             dst: Some(self.dst.full()),
+            args: self.run_args(),
+            log: Some(self.log_target(default_log_dir)),
         }
     }
 
-    /// Equivalent command-line arguments, used for the dry-run preview.
-    fn cli_args(&self) -> Vec<String> {
+    /// The rclone command for this task, without logging flags.
+    pub fn cli_args(&self) -> Vec<String> {
         let mut a = vec![self.mode.clone(), self.src.full(), self.dst.full()];
         for r in self.rules() {
             a.push("--filter".into());
             a.push(r);
+        }
+        if self.mode == "check" {
+            if self.one_way {
+                a.push("--one-way".into());
+            }
+            return a;
         }
         if self.checksum {
             a.push("--checksum".into());
@@ -164,12 +237,13 @@ impl Tasks {
         self.list.lock().unwrap().clone()
     }
 
-    /// Tasks with `next_run` filled in, for the UI.
-    pub fn all_with_next_run(&self) -> Vec<Task> {
+    /// Tasks with `next_run` and `log_path` filled in, for the UI.
+    pub fn all_with_next_run(&self, default_log_dir: &Path) -> Vec<Task> {
         let now = chrono::Local::now();
         let mut list = self.all();
         for t in &mut list {
             t.next_run = t.schedule.as_ref().and_then(|s| scheduler::next_run(s, now, t.last_triggered));
+            t.log_path = Some(t.log_path(default_log_dir).display().to_string());
         }
         list
     }
@@ -183,6 +257,7 @@ impl Tasks {
         task.name = task.name.trim().to_string();
         let mut list = self.list.lock().unwrap();
         task.next_run = None;
+        task.log_path = None;
         if task.id.is_empty() {
             task.id = random_hex(6);
             task.last_run = None;
@@ -232,19 +307,13 @@ impl Tasks {
     /// Runs `rclone <mode> --dry-run` and reports what would be copied, moved and deleted.
     pub fn preview(&self, task: &Task, token: &str, binary: &str, settings: &Settings) -> Result<Value, String> {
         task.validate()?;
-        let mut cmd = Command::new(binary);
-        cmd.args(task.cli_args())
-            .args(["--dry-run", "--use-json-log", "--log-level", "NOTICE", "--stats", "0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if !settings.config_path.trim().is_empty() {
-            cmd.arg("--config").arg(settings.config_path.trim());
+        if task.mode == "check" {
+            return Err("Una comparación no cambia nada, así que no necesita vista previa.".into());
         }
-        for flag in settings.extra_flags.split_whitespace().filter(|f| !f.starts_with("--rc")) {
-            cmd.arg(flag);
-        }
-        hide_console(&mut cmd);
+        let mut args = task.cli_args();
+        args.extend(["--dry-run", "--use-json-log", "--log-level", "NOTICE", "--stats", "0"].map(String::from));
+        let mut cmd = cli_command(binary, settings, &args);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| format!("No se pudo ejecutar rclone: {e}"))?;
         let stderr = child.stderr.take().ok_or("Sin salida de rclone")?;
@@ -340,6 +409,55 @@ mod tests {
         assert_eq!(l("/Users/ana", "Fotos"), "/Users/ana/Fotos");
         assert_eq!(l("/", "tmp"), "/tmp");
         assert_eq!(l("C:\\", "Datos"), "C:\\Datos");
+    }
+
+    fn task(mode: &str, fs: &str, path: &str) -> Task {
+        Task {
+            name: "x".into(),
+            mode: mode.into(),
+            src: Loc { fs: fs.into(), path: path.into() },
+            dst: Loc { fs: "b:".into(), path: "".into() },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_log_names() {
+        assert_eq!(task("sync", "/Users/ana", "Fotos/2024").default_log_name(), "2024-sincronizar.log");
+        assert_eq!(task("copy", "/Users/ana", "").default_log_name(), "ana-copiar.log");
+        assert_eq!(task("check", "R2:", "").default_log_name(), "R2-comparar.log");
+        assert_eq!(task("move", "/", "").default_log_name(), "disco-mover.log");
+        assert_eq!(task("move", "C:\\", "").default_log_name(), "C-mover.log");
+        assert_eq!(task("copy", "drive:", "a:b*c").default_log_name(), "a_b_c-copiar.log");
+    }
+
+    #[test]
+    fn log_path_uses_defaults_only_when_empty() {
+        let mut t = task("sync", "/Users/ana", "Fotos");
+        let def = Path::new("/logs");
+        assert_eq!(t.log_path(def), Path::new("/logs/Fotos-sincronizar.log"));
+        t.log = TaskLog { dir: "/tmp/x".into(), file: "mio.log".into(), level: "DEBUG".into() };
+        assert_eq!(t.log_path(def), Path::new("/tmp/x/mio.log"));
+        assert!(t.validate().is_ok());
+        t.log.file = "sub/mio.log".into();
+        assert!(t.validate().is_err());
+        t.log.file = "mio.log".into();
+        t.log.level = "LOUD".into();
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn check_args() {
+        let mut t = task("check", "/Users/ana", "Fotos");
+        t.checksum = true;
+        t.create_empty_dirs = true;
+        assert_eq!(t.cli_args(), ["check", "/Users/ana/Fotos", "b:"]);
+        t.one_way = true;
+        assert_eq!(t.cli_args(), ["check", "/Users/ana/Fotos", "b:", "--one-way"]);
+        t.log.level = "ERROR".into();
+        let a = t.run_args();
+        let i = a.iter().position(|x| x == "--log-level").unwrap();
+        assert_eq!(a[i + 1], "NOTICE");
     }
 
     #[test]

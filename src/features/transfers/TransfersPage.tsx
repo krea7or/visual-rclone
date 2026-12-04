@@ -5,7 +5,7 @@ import type { JobRecord } from "../../api/types";
 import { useApp } from "../../app/store";
 import { formatBytes, formatDuration, formatSpeed, plural } from "../../lib/format";
 
-const KIND_LABEL: Record<string, string> = { copy: "Copia", move: "Movimiento", sync: "Sincronización" };
+const KIND_LABEL: Record<string, string> = { copy: "Copia", move: "Movimiento", sync: "Sincronización", check: "Comparación" };
 const ORIGIN_LABEL: Record<string, string> = { explorer: "Explorador", task: "Tarea", schedule: "Programada" };
 
 function pct(j: JobRecord): number | null {

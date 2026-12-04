@@ -409,6 +409,20 @@ pub fn random_hex(n: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A one-off rclone command (not the rcd daemon) with the user's config file and extra flags.
+pub fn cli_command(binary: &str, settings: &Settings, args: &[String]) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.args(args);
+    if !settings.config_path.trim().is_empty() {
+        cmd.arg("--config").arg(settings.config_path.trim());
+    }
+    for flag in settings.extra_flags.split_whitespace().filter(|f| !f.starts_with("--rc")) {
+        cmd.arg(flag);
+    }
+    hide_console(&mut cmd);
+    cmd
+}
+
 /// Keeps Windows from flashing a console window for child processes.
 pub fn hide_console(cmd: &mut Command) {
     #[cfg(windows)]

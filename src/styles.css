@@ -398,3 +398,12 @@ th.col-size .th-btn { text-align: right; }
 .days button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .input-group > select { flex: 1; min-width: 0; }
 .form .segmented { align-self: flex-start; }
+
+/* ---------- Compare ---------- */
+.callout-ok { background: color-mix(in srgb, var(--ok) 12%, var(--panel)); border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
+.compare-result { display: flex; flex-direction: column; gap: 12px; }
+.compare-result .preview-summary { margin-bottom: 0; }
+.compare-result .preview-list { max-height: 420px; }
+.compare-paths { margin: 0 0 12px; }
+.log-settings { padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--panel-2); gap: 12px; margin: 0; }
+.log-settings .grid2 { display: grid; grid-template-columns: 1fr 220px; gap: 12px; }
