@@ -23,14 +23,18 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v0.0.0-build{0}', github.run_number) }}
         run: |
-          find_draft() { gh api "repos/$REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -n1; }
-          id=$(find_draft)
+          # Reuse a draft left by an earlier run of this tag.
+          id=$(gh api "repos/$REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -n1)
           if [ -z "$id" ]; then
-            gh release create "$TAG" --repo "$REPO" --draft --target "$GITHUB_SHA" \
-              --title "Visual Rclone $TAG" \
-              --notes "Instaladores para macOS y Windows con el rclone oficial incluido (versión fijada en package.json, config.rcloneVersion)."
-            id=$(find_draft)
+            # Take the id from the create response: the release list doesn't show a new draft right away.
+            id=$(gh api -X POST "repos/$REPO/releases" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -F draft=true \
+              -f name="Visual Rclone $TAG" \
+              -f body="Instaladores para macOS y Windows con el rclone oficial incluido (versión fijada en package.json, config.rcloneVersion)." \
+              --jq .id)
           fi
+          # Without an id the builds would skip every upload and still pass.
+          if [ -z "$id" ]; then echo "::error::No se pudo crear el borrador de la release"; exit 1; fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
