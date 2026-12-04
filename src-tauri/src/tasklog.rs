@@ -110,6 +110,11 @@ impl LogWriter {
         }
     }
 
+    /// Writes a line of the app's own, whatever the chosen level.
+    pub fn note(&mut self, text: &str) {
+        self.write(&format!("{} NOTICE: {text}\n", now_text()));
+    }
+
     /// Writes the final progress block and how the run ended.
     pub fn finish(&mut self, outcome: &str) {
         self.flush_stats();

@@ -1,5 +1,6 @@
 mod commands;
 mod compare;
+mod conflicts;
 mod guard;
 mod jobs;
 mod mounts;
@@ -46,20 +47,50 @@ fn notify_finished(app: &AppHandle, job: &JobRecord) {
     if !state.settings().notify_on_finish || job.dry_run {
         return;
     }
-    // Scheduled jobs always notify; the rest only when the window isn't in front.
-    let window_in_front = app
-        .get_webview_window("main")
-        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
-        .unwrap_or(false);
-    if job.origin != "schedule" && window_in_front {
+    // Scheduled jobs always notify; the rest only when the window isn't in front
+    // (where the window itself shows the conflicts).
+    if job.origin != "schedule" && window_in_front(app) {
         return;
     }
-    let (title, body) = if job.success {
+    let pending = job.conflicts.as_ref().map_or(0, |c| c.pending);
+    let (title, body) = if pending > 0 {
+        (
+            format!("Conflictos en {}", job.label),
+            format!("{} ya existían en el destino y son distintos. Decide qué hacer con ellos en Transferencias.", files(pending)),
+        )
+    } else if job.success {
         (format!("Terminado: {}", job.label), "La transferencia se completó correctamente.".to_string())
     } else {
         (format!("Error en {}", job.label), job.error.clone())
     };
     let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn files(n: usize) -> String {
+    if n == 1 { "1 archivo".into() } else { format!("{n} archivos") }
+}
+
+fn window_in_front(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+/// "Preguntarme en cuanto aparezca": the first conflict of a run is announced at once.
+/// With the window in front, the window itself opens the conflicts.
+fn notify_conflicts(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    for (label, pending) in state.jobs.conflicts.take_live_alerts() {
+        if !state.settings().notify_on_finish || window_in_front(app) {
+            continue;
+        }
+        let _ = app
+            .notification()
+            .builder()
+            .title(format!("Conflictos en {label}"))
+            .body(format!("{} ya existen en el destino y son distintos. La copia sigue con el resto mientras decides.", files(pending)))
+            .show();
+    }
 }
 
 /// Refreshes job progress once per second, records results and keeps the tray current.
@@ -73,6 +104,7 @@ fn job_monitor(app: AppHandle) {
             state.tasks.record_result(job);
             notify_finished(&app, job);
         }
+        notify_conflicts(&app);
         let running = state.jobs.snapshot().1.running;
         if running != last_running || !finished.is_empty() {
             last_running = running;

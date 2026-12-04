@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { call, errorText, inTauri } from "../../api/backend";
-import type { ExistingPolicy, LogLevel, Schedule, ScheduleKind, Task, TaskLog, TaskMode } from "../../api/types";
+import type { AskWhen, ExistingPolicy, LogLevel, Schedule, ScheduleKind, Task, TaskLog, TaskMode } from "../../api/types";
 import { useApp } from "../../app/store";
 import { LocationPicker } from "../../components/LocationPicker";
 import { Modal } from "../../components/Modal";
@@ -30,11 +30,21 @@ export const EXISTING_INFO: Record<ExistingPolicy, { label: string; short: strin
     short: "Solo más recientes",
     help: "Un archivo del destino solo se reemplaza si el del origen tiene una fecha de modificación más reciente. Respeta lo que se haya editado en el destino.",
   },
+  ask: {
+    label: "Preguntarme",
+    short: "Pregunta",
+    help: "Se copia todo lo nuevo. Los archivos que ya existen y son distintos no se tocan: quedan como conflictos para que decidas si sobrescribirlos, conservar el del destino o conservar ambos, mientras la tarea sigue o al terminar.",
+  },
+};
+
+export const ASK_WHEN_LABEL: Record<AskWhen, string> = {
+  live: "En cuanto aparezca el primero",
+  end: "Al terminar",
 };
 
 /** Policies that make sense for a mode: moving with --update would delete sources it didn't copy. */
 export function existingChoices(mode: TaskMode): ExistingPolicy[] {
-  return mode === "move" ? ["overwrite", "skip"] : ["overwrite", "skip", "newer"];
+  return mode === "move" ? ["overwrite", "skip", "ask"] : ["overwrite", "skip", "newer", "ask"];
 }
 
 /** The verb used in default log names, e.g. "Fotos-sincronizar.log". */
@@ -80,6 +90,7 @@ export function emptyTask(): Task {
     checksum: false,
     createEmptyDirs: true,
     onExisting: "overwrite",
+    askWhen: "end",
     schedule: null,
     lastRun: null,
     oneWay: false,
@@ -215,6 +226,26 @@ function ScheduleEditor({ value, onChange }: { value: Schedule | null; onChange:
   );
 }
 
+export function AskWhenEditor({ value, onChange }: { value: AskWhen; onChange: (w: AskWhen) => void }) {
+  return (
+    <div className="field sub-field">
+      <span className="field-label">Cuándo preguntar</span>
+      <div className="segmented">
+        {(Object.keys(ASK_WHEN_LABEL) as AskWhen[]).map((w) => (
+          <button key={w} type="button" className={value === w ? "on" : ""} aria-pressed={value === w} onClick={() => onChange(w)}>
+            {ASK_WHEN_LABEL[w]}
+          </button>
+        ))}
+      </div>
+      <span className="field-help">
+        {value === "live"
+          ? "La ventana de conflictos se abre (o llega un aviso) con el primero; puedes ir decidiendo mientras se copia el resto."
+          : "Al terminar se abre la ventana de conflictos (o llega un aviso). Si nadie decide, como en las tareas programadas, esperan en Transferencias."}
+      </span>
+    </div>
+  );
+}
+
 function ExistingEditor({ mode, value, onChange }: { mode: TaskMode; value: ExistingPolicy; onChange: (p: ExistingPolicy) => void }) {
   return (
     <div className="field">
@@ -237,7 +268,7 @@ function ExistingEditor({ mode, value, onChange }: { mode: TaskMode; value: Exis
 export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClose: () => void; onSaved: (t: Task) => void }) {
   const { toast } = useApp();
   // Tasks saved before this option existed have no value: they overwrite.
-  const [task, setTask] = useState<Task>({ ...initial, onExisting: initial.onExisting || "overwrite" });
+  const [task, setTask] = useState<Task>({ ...initial, onExisting: initial.onExisting || "overwrite", askWhen: initial.askWhen || "end" });
   const [filters, setFilters] = useState(initial.filters.join("\n"));
   // The log name follows the source folder and the task type until the user types their own.
   const [autoName, setAutoName] = useState(!initial.log.file || initial.log.file === defaultLogName(initial));
@@ -331,6 +362,9 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
 
         {(task.mode === "copy" || task.mode === "move") && (
           <ExistingEditor mode={task.mode} value={task.onExisting} onChange={(onExisting) => setTask({ ...task, onExisting })} />
+        )}
+        {(task.mode === "copy" || task.mode === "move") && task.onExisting === "ask" && (
+          <AskWhenEditor value={task.askWhen} onChange={(askWhen) => setTask({ ...task, askWhen })} />
         )}
 
         <label className="field">

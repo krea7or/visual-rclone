@@ -64,6 +64,24 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
             .jobs
             .result(arg_str(&args, "uid")?)
             .ok_or_else(|| "El resultado ya no está disponible: se guarda hasta que cierras la app. Los detalles están en el registro de la tarea.".to_string()),
+        "job_conflicts" => to_value(
+            state
+                .jobs
+                .conflicts_of(arg_str(&args, "uid")?)
+                .ok_or("Esos conflictos ya no están disponibles.")?,
+        ),
+        "job_resolve" => {
+            let decisions: Vec<(String, String)> = args
+                .get("decisions")
+                .and_then(Value::as_array)
+                .ok_or("Faltan las decisiones")?
+                .iter()
+                .filter_map(|d| Some((d.get("path")?.as_str()?.to_string(), d.get("action")?.as_str()?.to_string())))
+                .collect();
+            let binary = state.daemon.status().binary.ok_or("rclone no está disponible")?;
+            let started = state.jobs.resolve(&state.daemon, &binary, &state.settings(), &state.file("resolve"), arg_str(&args, "uid")?, decisions)?;
+            to_value(started)
+        }
         "jobs_list" => {
             let (jobs, summary) = state.jobs.snapshot();
             Ok(json!({ "jobs": jobs, "summary": summary }))

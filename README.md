@@ -12,8 +12,10 @@ Interfaz de escritorio para [rclone](https://rclone.org) en macOS y Windows.
 - **Explorador** de dos paneles (equipo local y remotos): copiar y mover con botones o
   arrastrando (Alt/⌥ mueve), crear carpetas, renombrar, eliminar y ver el espacio libre.
 - **Tareas** guardadas (copiar, sincronizar, mover) con filtros. Al copiar o mover se elige qué
-  hacer con lo que ya existe en el destino: sobrescribirlo si cambió, no sobrescribirlo nunca o
-  solo si el origen es más reciente (el explorador tiene la misma opción en Ajustes). Antes de sincronizar o mover se
+  hacer con lo que ya existe en el destino: sobrescribirlo si cambió, no sobrescribirlo nunca,
+  solo si el origen es más reciente o **preguntarme**. Con «Preguntarme» se copia todo lo nuevo y
+  los archivos que ya existen y son distintos quedan como conflictos: puedes decidir (sobrescribir,
+  conservar el del destino o conservar ambos) mientras la tarea sigue o al terminar. Antes de sincronizar o mover se
   muestra una vista previa real (`rclone --dry-run`) con lo que se copiará y lo que se borrará.
 - **Programación**: cada cierto tiempo, cada día o algunos días a una hora. Si la app estaba
   cerrada a esa hora, la tarea se ejecuta al abrirla.
@@ -47,6 +49,7 @@ src-tauri/src/
   commands.rs            Todas las operaciones del backend (`dispatch`)
   jobs.rs                Registro y seguimiento de trabajos asíncronos
   tasks.rs               Tareas guardadas y vista previa con --dry-run
+  conflicts.rs           Conflictos de «Preguntarme»: búsqueda con --dry-run y resolución
   scheduler.rs           Cálculo de cuándo toca una tarea programada
   mounts.rs              Montajes guardados y requisitos FUSE/NFS/WinFsp
   tray.rs                Icono en la barra de menús / bandeja

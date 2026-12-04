@@ -39,6 +39,9 @@ interface AppContextValue {
   confirm: (opts: ConfirmOptions) => Promise<boolean>;
   pendingConfirm: PendingConfirm | null;
   closeConfirm: (ok: boolean) => void;
+  /** Job whose conflicts window is open. */
+  conflictsUid: string | null;
+  openConflicts: (uid: string | null) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -51,6 +54,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [summary, setSummary] = useState<JobsSummary | null>(null);
+  const [conflictsUid, setConflictsUid] = useState<string | null>(null);
   const toastId = useRef(0);
   const lastState = useRef<string | null>(null);
   const jobsKey = useRef("");
@@ -129,8 +133,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       confirm,
       pendingConfirm,
       closeConfirm,
+      conflictsUid,
+      openConflicts: setConflictsUid,
     }),
-    [status, refreshStatus, remotes, refreshRemotes, page, toasts, toast, dismissToast, jobs, summary, refreshJobs, confirm, pendingConfirm, closeConfirm],
+    [status, refreshStatus, remotes, refreshRemotes, page, toasts, toast, dismissToast, jobs, summary, refreshJobs, confirm, pendingConfirm, closeConfirm, conflictsUid],
   );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

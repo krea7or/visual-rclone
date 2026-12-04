@@ -20,9 +20,47 @@ export interface Settings {
 
 /**
  * What to do with a file that already exists in the destination and is different:
- * overwrite it (rclone's default), never overwrite, or only when the source is newer.
+ * overwrite it (rclone's default), never overwrite, only when the source is newer,
+ * or leave it aside as a conflict for the user to decide ("ask").
  */
-export type ExistingPolicy = "overwrite" | "skip" | "newer";
+export type ExistingPolicy = "overwrite" | "skip" | "newer" | "ask";
+
+/** With "ask": open the conflicts at the first one, or when the run finishes. */
+export type AskWhen = "live" | "end";
+
+/** What the job list shows about a run's conflicts. */
+export interface ConflictInfo {
+  total: number;
+  pending: number;
+  /** The search is still going on. */
+  detecting: boolean;
+  askWhen: AskWhen;
+  /** Why the search could not finish, if it didn't. */
+  error: string;
+}
+
+/** "keep" leaves the destination as it is (when moving, the file stays in the source). */
+export type ConflictAction = "overwrite" | "keep" | "both";
+
+export interface ConflictItem {
+  path: string;
+  reason: string;
+  decision: ConflictAction | "";
+}
+
+export interface ConflictSet {
+  uid: string;
+  label: string;
+  kind: string;
+  origin: string;
+  src: string;
+  dst: string;
+  logPath: string | null;
+  askWhen: AskWhen;
+  detecting: boolean;
+  error: string;
+  items: ConflictItem[];
+}
 
 export interface LogLine {
   seq: number;
@@ -92,6 +130,10 @@ export interface JobRecord {
   success: boolean;
   error: string;
   stats: CoreStats | null;
+  /** Files that already existed in the destination (policy "ask"). */
+  conflicts?: ConflictInfo | null;
+  /** For a run that applies conflict decisions: the run they came from. */
+  parentUid?: string | null;
 }
 
 export interface JobsSummary {
@@ -149,6 +191,7 @@ export interface Task {
   createEmptyDirs: boolean;
   /** Copy and move only. */
   onExisting: ExistingPolicy;
+  askWhen: AskWhen;
   schedule: Schedule | null;
   lastRun: LastRun | null;
   /** Compare only: just check that everything in the source is in the destination. */

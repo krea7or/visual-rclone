@@ -5,6 +5,7 @@ import type { JobRecord } from "../../api/types";
 import { useApp } from "../../app/store";
 import { formatBytes, formatDuration, formatSpeed, plural } from "../../lib/format";
 import { CompareDialog } from "../tasks/CompareDialog";
+import { ConflictsBadge } from "./ConflictsDialog";
 import { checkProgressText, jobPercent } from "./progress";
 
 const KIND_LABEL: Record<string, string> = { copy: "Copia", move: "Movimiento", sync: "Sincronización", check: "Comparación" };
@@ -31,6 +32,7 @@ function RunningJob({ job, onStop, onView }: { job: JobRecord; onStop: () => voi
         </div>
         <span className="tag tag-run">{KIND_LABEL[job.kind] ?? job.kind}</span>
         <div className="job-actions">
+          <ConflictsBadge job={job} />
           {isCheck && (
             <button className="btn btn-sm btn-ghost" onClick={onView}>
               <Eye size={13} /> Ver
@@ -225,6 +227,14 @@ export function TransfersPage() {
                       <span className="tag tag-error" title={j.error}>Error</span>
                     )}
                     {!j.success && j.error && <div className={`small error-line ${j.hasResult ? "text-warn" : "text-danger"}`}>{j.error}</div>}
+                    {j.conflicts && j.conflicts.pending > 0 && (
+                      <div className="history-action">
+                        <ConflictsBadge job={j} />
+                      </div>
+                    )}
+                    {j.conflicts && j.conflicts.total > 0 && j.conflicts.pending === 0 && (
+                      <div className="muted small">{plural(j.conflicts.total, "conflicto resuelto", "conflictos resueltos")}</div>
+                    )}
                   </td>
                   <td className="num">
                     {j.kind === "check" ? (

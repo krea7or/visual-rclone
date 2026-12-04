@@ -5,6 +5,7 @@ import { fullPath } from "../../api/rclone";
 import type { JobRecord, Task } from "../../api/types";
 import { useApp } from "../../app/store";
 import { formatDate } from "../../lib/format";
+import { ConflictsBadge } from "../transfers/ConflictsDialog";
 import { CompareDialog } from "./CompareDialog";
 import { PreviewDialog } from "./PreviewDialog";
 import { EXISTING_INFO, MODE_INFO, TaskEditor, emptyTask } from "./TaskEditor";
@@ -156,12 +157,20 @@ export function TasksPage() {
                 </td>
                 <td>
                   {runningTaskIds.has(t.id) ? (
-                    <span className="tag tag-run">En curso</span>
+                    <>
+                      <span className="tag tag-run">En curso</span>
+                      <div className="history-action">
+                        <ConflictsBadge job={jobs.find((j) => !j.finished && j.taskId === t.id)} />
+                      </div>
+                    </>
                   ) : t.lastRun ? (
                     <>
                       <span className={`tag ${t.lastRun.success ? "tag-ok" : "tag-error"}`}>{t.lastRun.success ? "Correcta" : "Con error"}</span>
                       <div className="muted small">{formatDate(new Date(t.lastRun.at).toISOString())}</div>
                       {!t.lastRun.success && <div className="text-danger small error-line">{t.lastRun.error}</div>}
+                      <div className="history-action">
+                        <ConflictsBadge job={jobs.find((j) => j.uid === t.lastRun?.jobUid)} />
+                      </div>
                     </>
                   ) : (
                     <span className="muted">Nunca</span>

@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
 
-use crate::jobs::{JobRecord, ProcessJob, now_ms};
+use crate::conflicts;
+use crate::jobs::{Detect, JobRecord, ProcessJob, now_ms};
 use crate::scheduler::{self, Schedule};
 use crate::rclone::{cli_command, random_hex};
 use crate::settings::{Settings, read_json, write_json};
@@ -17,9 +18,10 @@ use crate::tasklog::{LEVELS, LogTarget, run_level};
 const PREVIEW_LIMIT: usize = 5000;
 
 /// Policies for files that already exist in the destination and differ:
-/// "overwrite" (rclone's default), "skip" (`--ignore-existing`) and
-/// "newer" (`--update`: only when the source is more recent).
-pub const ON_EXISTING: [&str; 3] = ["overwrite", "skip", "newer"];
+/// "overwrite" (rclone's default), "skip" (`--ignore-existing`), "newer"
+/// (`--update`: only when the source is more recent) and "ask" (`--ignore-existing`
+/// plus a search for conflicts that wait for the user's decision, see conflicts.rs).
+pub const ON_EXISTING: [&str; 4] = ["overwrite", "skip", "newer", "ask"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -106,6 +108,8 @@ pub struct Task {
     /// Copy and move only: what to do with a file that already exists in the
     /// destination and is different. See `ON_EXISTING`; empty means "overwrite".
     pub on_existing: String,
+    /// With "ask": "live" tells the user at the first conflict, "end" (or empty) when the run finishes.
+    pub ask_when: String,
     /// Compare only: just check that everything in the source is in the destination.
     pub one_way: bool,
     pub log: TaskLog,
@@ -225,7 +229,18 @@ impl Task {
             args: self.run_args(),
             log: Some(self.log_target(default_log_dir)),
             compare: (self.mode == "check").then_some(self.one_way),
+            detect: self.detect(),
+            parent_uid: None,
+            cleanup: None,
         }
+    }
+
+    /// With "ask", the dry run that finds conflicts while the task copies the rest.
+    pub fn detect(&self) -> Option<Detect> {
+        (self.existing_policy() == "ask").then(|| Detect {
+            args: conflicts::detect_args(&self.src.full(), &self.dst.full(), &self.rules(), self.checksum),
+            ask_when: if self.ask_when == "live" { "live".into() } else { "end".into() },
+        })
     }
 
     /// The rclone command for this task, without logging flags.
@@ -245,7 +260,7 @@ impl Task {
             a.push("--checksum".into());
         }
         match self.existing_policy() {
-            "skip" => a.push("--ignore-existing".into()),
+            "skip" | "ask" => a.push("--ignore-existing".into()),
             "newer" => a.push("--update".into()),
             _ => {}
         }
@@ -517,6 +532,13 @@ mod tests {
         t.on_existing = "skip".into();
         assert!(t.validate().is_ok());
         assert_eq!(t.cli_args(), ["move", "/Users/ana/Fotos", "b:", "--ignore-existing", "--delete-empty-src-dirs"]);
+        assert!(t.detect().is_none());
+        t.on_existing = "ask".into();
+        t.filters = vec!["- *.tmp".into()];
+        assert_eq!(t.cli_args(), ["move", "/Users/ana/Fotos", "b:", "--filter", "- *.tmp", "--ignore-existing", "--delete-empty-src-dirs"]);
+        let d = t.detect().unwrap();
+        assert_eq!(&d.args[..5], ["copy", "/Users/ana/Fotos", "b:", "--filter", "- *.tmp"]);
+        assert_eq!(d.ask_when, "end");
         t.on_existing = "whatever".into();
         assert!(t.validate().is_err());
     }

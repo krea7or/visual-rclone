@@ -3,6 +3,7 @@ import { AppProvider, useApp, type Page } from "./app/store";
 import { Sidebar, type NavItem } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { ConfirmDialog, Toasts } from "./components/Overlays";
+import { ConflictsHost } from "./features/transfers/ConflictsDialog";
 import { ExplorerPage } from "./features/explorer/ExplorerPage";
 import { HomePage } from "./features/home/HomePage";
 import { LogsPage } from "./features/logs/LogsPage";
@@ -58,6 +59,7 @@ function Shell() {
       </main>
       <StatusBar />
       <Toasts />
+      <ConflictsHost />
       <ConfirmDialog />
     </div>
   );

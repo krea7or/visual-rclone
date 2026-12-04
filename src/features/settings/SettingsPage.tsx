@@ -127,7 +127,7 @@ export function SettingsPage() {
         <div className="field">
           <span className="field-label">Si un archivo ya existe en el destino</span>
           <div className="segmented">
-            {(Object.keys(EXISTING_INFO) as ExistingPolicy[]).map((p) => (
+            {(["overwrite", "skip", "newer"] as ExistingPolicy[]).map((p) => (
               <button key={p} type="button" className={settings.explorerOnExisting === p ? "on" : ""} aria-pressed={settings.explorerOnExisting === p} onClick={() => setPref("explorerOnExisting", p)}>
                 {EXISTING_INFO[p].label}
               </button>

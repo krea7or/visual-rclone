@@ -3,17 +3,20 @@
 //! them, so we keep our own list with labels, and a background monitor refreshes
 //! progress and final results. Tasks run as their own `rclone` process instead, so
 //! each one can write its own log; a thread per process reads its progress.
+//! A copy or move that asks before overwriting also runs a second process that
+//! looks for conflicts while it copies (see conflicts.rs).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::compare;
+use crate::conflicts::{self, ConflictInfo, ConflictSet, Conflicts, Detector};
 use crate::rclone::{Daemon, app_log, cli_command, random_hex};
 use crate::settings::{Settings, read_json, write_json};
 use crate::tasklog::{LogTarget, LogWriter};
@@ -48,6 +51,12 @@ pub struct JobRecord {
     pub error: String,
     /// Latest `core/stats` for this job's group.
     pub stats: Option<Value>,
+    /// Files that already existed in the destination and wait for a decision.
+    /// Output only: filled from `Conflicts` whenever the list is read.
+    #[serde(skip_deserializing)]
+    pub conflicts: Option<ConflictInfo>,
+    /// For a run that applies conflict decisions: the run they came from.
+    pub parent_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -91,6 +100,30 @@ pub struct ProcessJob {
     pub log: Option<LogTarget>,
     /// Set for comparisons (`rclone check --combined -`): whether it is one-way.
     pub compare: Option<bool>,
+    /// Look for conflicts alongside the run (policy "ask").
+    pub detect: Option<Detect>,
+    pub parent_uid: Option<String>,
+    /// A temporary file to delete when the run ends.
+    pub cleanup: Option<PathBuf>,
+}
+
+/// The dry run that finds conflicts, and when to tell the user about them.
+#[derive(Debug, Clone)]
+pub struct Detect {
+    pub args: Vec<String>,
+    pub ask_when: String,
+}
+
+/// How the conflict search of a run ended.
+enum Detection {
+    Done,
+    Failed(String),
+    Stopped,
+}
+
+/// Key of a run's conflict search in `procs`.
+fn detect_key(uid: &str) -> String {
+    format!("{uid}#conflicts")
 }
 
 pub struct Jobs {
@@ -102,6 +135,7 @@ pub struct Jobs {
     ended: Arc<Mutex<Vec<JobRecord>>>,
     /// Latest compare results by job uid, newest last.
     results: Arc<Mutex<VecDeque<(String, Value)>>>,
+    pub conflicts: Arc<Conflicts>,
 }
 
 pub fn now_ms() -> u64 {
@@ -124,7 +158,10 @@ impl Jobs {
         for j in list.iter_mut() {
             j.has_result = false;
         }
+        let conflicts = Conflicts::load(file.with_file_name("conflicts.json"));
+        conflicts.retain(|uid| list.iter().any(|j| j.uid == uid));
         Self {
+            conflicts: Arc::new(conflicts),
             list: Arc::new(Mutex::new(list)),
             file,
             procs: Arc::new(Mutex::new(HashMap::new())),
@@ -136,6 +173,12 @@ impl Jobs {
     fn persist(&self, list: &[JobRecord]) {
         let finished: Vec<&JobRecord> = list.iter().filter(|j| j.finished).collect();
         let _ = write_json(&self.file, &finished);
+        self.conflicts.retain(|uid| list.iter().any(|j| j.uid == uid));
+    }
+
+    fn with_conflicts(&self, mut rec: JobRecord) -> JobRecord {
+        rec.conflicts = self.conflicts.info(&rec.uid);
+        rec
     }
 
     pub fn start(&self, daemon: &Daemon, req: StartJob) -> Result<JobRecord, String> {
@@ -191,8 +234,41 @@ impl Jobs {
             dst: req.dst,
             process: true,
             log_path: req.log.as_ref().map(|l| l.path.display().to_string()),
+            parent_uid: req.parent_uid.clone(),
             started_at: now_ms(),
             ..Default::default()
+        };
+        // The conflict search starts with the run; if it can't, the run doesn't either.
+        let detector = match &req.detect {
+            Some(d) => {
+                let mut dcmd = cli_command(binary, settings, &d.args);
+                dcmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+                match dcmd.spawn() {
+                    Ok(mut dchild) => {
+                        let derr = dchild.stderr.take();
+                        self.conflicts.begin(ConflictSet {
+                            uid: rec.uid.clone(),
+                            label: rec.label.clone(),
+                            kind: rec.kind.clone(),
+                            origin: rec.origin.clone(),
+                            src: rec.src.clone().unwrap_or_default(),
+                            dst: rec.dst.clone().unwrap_or_default(),
+                            log_path: rec.log_path.clone(),
+                            ask_when: d.ask_when.clone(),
+                            detecting: true,
+                            ..Default::default()
+                        });
+                        self.procs.lock().unwrap().insert(detect_key(&rec.uid), dchild);
+                        derr
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("No se pudo ejecutar rclone para buscar conflictos: {e}"));
+                    }
+                }
+            }
+            None => None,
         };
         app_log(&daemon.logs, "APP", format!("Tarea iniciada: {}", rec.label));
         {
@@ -204,7 +280,40 @@ impl Jobs {
 
         let (list, procs, ended, results, uid) =
             (self.list.clone(), self.procs.clone(), self.ended.clone(), self.results.clone(), rec.uid.clone());
+        let conflicts = self.conflicts.clone();
+        let cleanup = req.cleanup.clone();
         std::thread::spawn(move || {
+            // Conflicts are found while the run copies everything else.
+            let detection = detector.map(|derr| {
+                let (procs, conflicts, uid) = (procs.clone(), conflicts.clone(), uid.clone());
+                std::thread::spawn(move || {
+                    let mut d = Detector::default();
+                    let mut last_error: Option<String> = None;
+                    for line in BufReader::new(derr).lines().map_while(Result::ok) {
+                        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                        if let Some(c) = d.line(&v) {
+                            conflicts.add(&uid, c);
+                        } else if matches!(v.get("level").and_then(Value::as_str), Some("error" | "critical")) {
+                            last_error = v.get("msg").and_then(Value::as_str).map(String::from);
+                        }
+                    }
+                    let outcome = match procs.lock().unwrap().remove(&detect_key(&uid)).map(|mut c| c.wait()) {
+                        None => Detection::Stopped,
+                        Some(Ok(st)) if st.success() => Detection::Done,
+                        Some(Ok(st)) => Detection::Failed(last_error.unwrap_or_else(|| format!("rclone terminó con {st}"))),
+                        Some(Err(e)) => Detection::Failed(e.to_string()),
+                    };
+                    conflicts.end(
+                        &uid,
+                        match &outcome {
+                            Detection::Done => None,
+                            Detection::Failed(e) => Some(format!("No se pudieron buscar todos los conflictos: {e}")),
+                            Detection::Stopped => Some("Se detuvo antes de terminar de buscar conflictos.".into()),
+                        },
+                    );
+                    outcome
+                })
+            });
             // A comparison lists every file on stdout; read it alongside stderr so neither pipe fills up.
             let combined_reader = stdout.map(|out| {
                 std::thread::spawn(move || {
@@ -248,7 +357,19 @@ impl Jobs {
             }
             let combined = combined_reader.and_then(|h| h.join().ok());
             // Stopped from the app: `stop` already took the child out of the map.
-            let status = procs.lock().unwrap().remove(&uid).map(|mut c| c.wait());
+            let mut status = procs.lock().unwrap().remove(&uid).map(|mut c| c.wait());
+            // The run ends when the conflict search does too.
+            match detection.and_then(|h| h.join().ok()) {
+                Some(Detection::Stopped) => status = None,
+                Some(Detection::Failed(e)) if status.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|st| st.success())) => {
+                    summary = Some(format!("No se pudieron buscar los conflictos: {e}"));
+                    status = Some(Err(std::io::Error::other(summary.clone().unwrap_or_default())));
+                }
+                _ => {}
+            }
+            if let Some(f) = &cleanup {
+                let _ = std::fs::remove_file(f);
+            }
             let mut result: Option<Value> = None;
             let (success, error) = match (status, compare_one_way, &combined) {
                 (None, ..) => (false, "Detenido".to_string()),
@@ -263,12 +384,19 @@ impl Jobs {
                 (Some(Ok(st)), ..) => (false, summary.or(last_error).or(last_plain).unwrap_or_else(|| format!("rclone terminó con {st}"))),
                 (Some(Err(e)), ..) => (false, e.to_string()),
             };
-            let outcome = match (&result, success) {
+            let mut outcome = match (&result, success) {
                 (Some(_), true) => "Todo coincide".to_string(),
                 (Some(_), false) => format!("Diferencias: {error}"),
                 (None, true) => "Terminado correctamente".to_string(),
                 (None, false) => format!("Error: {error}"),
             };
+            if let Some(c) = conflicts.get(&uid).filter(|c| !c.items.is_empty()) {
+                for item in &c.items {
+                    let reason = if item.reason.is_empty() { "distinto" } else { &item.reason };
+                    log.note(&format!("Conflicto, ya existe en el destino: {} ({reason})", item.path));
+                }
+                outcome.push_str(&format!(". {} en conflicto, esperando una decisión", c.items.len()));
+            }
             log.finish(&outcome);
             if let Some(r) = &result {
                 let mut results = results.lock().unwrap();
@@ -287,7 +415,72 @@ impl Jobs {
                 ended.lock().unwrap().push(rec.clone());
             }
         });
-        Ok(rec)
+        Ok(self.with_conflicts(rec))
+    }
+
+    /// Applies the user's decisions to pending conflicts of run `uid`. Each action that
+    /// changes files becomes its own process, writing to the run's log.
+    pub fn resolve(
+        &self,
+        daemon: &Daemon,
+        binary: &str,
+        settings: &Settings,
+        tmp_dir: &Path,
+        uid: &str,
+        decisions: Vec<(String, String)>,
+    ) -> Result<Vec<JobRecord>, String> {
+        let set = self.conflicts.get(uid).ok_or("Esos conflictos ya no están disponibles.")?;
+        if let Some((_, a)) = decisions.iter().find(|(_, a)| !conflicts::ACTIONS.contains(&a.as_str())) {
+            return Err(format!("Decisión desconocida: {a}"));
+        }
+        let pending: std::collections::HashSet<&str> =
+            set.items.iter().filter(|c| c.decision.is_empty()).map(|c| c.path.as_str()).collect();
+        let decisions: Vec<(String, String)> = decisions.into_iter().filter(|(p, _)| pending.contains(p.as_str())).collect();
+        std::fs::create_dir_all(tmp_dir).map_err(|e| format!("No se pudo crear {}: {e}", tmp_dir.display()))?;
+        let mut started = vec![];
+        // Decisions recorded so far: "keep" needs no process.
+        let mut applied: Vec<&str> = vec!["keep"];
+        for (action, word) in [("overwrite", "sobrescribir"), ("both", "conservar ambos")] {
+            let paths: Vec<&str> = decisions.iter().filter(|(_, a)| a == action).map(|(p, _)| p.as_str()).collect();
+            if paths.is_empty() {
+                continue;
+            }
+            let list = tmp_dir.join(format!("{uid}-{action}-{}.txt", random_hex(4)));
+            std::fs::write(&list, format!("{}\n", paths.join("\n"))).map_err(|e| format!("No se pudo escribir {}: {e}", list.display()))?;
+            let suffix = (action == "both").then(conflicts::keep_both_suffix);
+            let req = ProcessJob {
+                label: format!("{} · {word} {}", set.label, if paths.len() == 1 { "1 archivo".to_string() } else { format!("{} archivos", paths.len()) }),
+                kind: set.kind.clone(),
+                origin: set.origin.clone(),
+                task_id: None,
+                src: Some(set.src.clone()),
+                dst: Some(set.dst.clone()),
+                args: conflicts::resolve_args(&set, &list, suffix.as_deref()),
+                log: set.log_path.as_ref().map(|p| LogTarget { path: p.into(), level: "INFO".into(), progress_every: 0 }),
+                compare: None,
+                detect: None,
+                parent_uid: Some(uid.to_string()),
+                cleanup: Some(list.clone()),
+            };
+            match self.start_process(daemon, binary, settings, req) {
+                Ok(rec) => {
+                    started.push(rec);
+                    applied.push(action);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&list);
+                    let done: Vec<(String, String)> = decisions.iter().filter(|(_, a)| applied.contains(&a.as_str())).cloned().collect();
+                    self.conflicts.decide(uid, &done);
+                    return Err(e);
+                }
+            }
+        }
+        self.conflicts.decide(uid, &decisions);
+        Ok(started)
+    }
+
+    pub fn conflicts_of(&self, uid: &str) -> Option<ConflictSet> {
+        self.conflicts.get(uid)
     }
 
     /// The result of a finished comparison, while it is still in memory.
@@ -305,9 +498,15 @@ impl Jobs {
     }
 
     pub fn stop(&self, daemon: &Daemon, uid: &str) -> Result<(), String> {
-        if let Some(mut c) = self.procs.lock().unwrap().remove(uid) {
-            let _ = c.kill();
-            let _ = c.wait();
+        let children: Vec<Child> = {
+            let mut procs = self.procs.lock().unwrap();
+            [procs.remove(uid), procs.remove(&detect_key(uid))].into_iter().flatten().collect()
+        };
+        if !children.is_empty() {
+            for mut c in children {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
             return Ok(());
         }
         let jobid = self
@@ -327,11 +526,12 @@ impl Jobs {
     }
 
     pub fn get(&self, uid: &str) -> Option<JobRecord> {
-        self.list.lock().unwrap().iter().find(|j| j.uid == uid).cloned()
+        let rec = self.list.lock().unwrap().iter().find(|j| j.uid == uid).cloned();
+        rec.map(|r| self.with_conflicts(r))
     }
 
     pub fn snapshot(&self) -> (Vec<JobRecord>, JobsSummary) {
-        let list = self.list.lock().unwrap().clone();
+        let list: Vec<JobRecord> = self.list.lock().unwrap().iter().cloned().map(|j| self.with_conflicts(j)).collect();
         let mut s = JobsSummary::default();
         let mut max_eta: Option<f64> = None;
         for j in list.iter().filter(|j| !j.finished) {
@@ -349,9 +549,10 @@ impl Jobs {
         (list, s)
     }
 
+    /// Empties the history, except runs with conflicts still waiting for a decision.
     pub fn clear_finished(&self) {
         let mut list = self.list.lock().unwrap();
-        list.retain(|j| !j.finished);
+        list.retain(|j| !j.finished || self.conflicts.has_pending(&j.uid));
         self.persist(&list);
     }
 
@@ -414,6 +615,7 @@ impl Jobs {
             }
         }
         if !just_finished.is_empty() {
+            just_finished = just_finished.into_iter().map(|j| self.with_conflicts(j)).collect();
             let list = self.list.lock().unwrap();
             self.persist(&list);
             for j in &just_finished {
@@ -426,5 +628,116 @@ impl Jobs {
             }
         }
         just_finished
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rclone::{LogBuffer, Logs};
+    use crate::tasks::{Loc, Task};
+    use std::fs;
+
+    /// The rclone bundled for this machine, if `npm run fetch-rclone` put one there.
+    fn bundled_rclone() -> Option<String> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rclone-"))
+        }).map(|p| p.display().to_string())
+    }
+
+    fn wait(jobs: &Jobs, uid: &str) -> JobRecord {
+        for _ in 0..300 {
+            let j = jobs.get(uid).unwrap();
+            if j.finished {
+                return j;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("el trabajo no terminó");
+    }
+
+    fn write(p: &Path, text: &str) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    /// A copy that asks: new files are copied, existing ones are left alone and listed,
+    /// and each decision then does what it says.
+    #[test]
+    fn ask_copies_new_files_and_resolves_conflicts() {
+        let Some(binary) = bundled_rclone() else {
+            eprintln!("sin rclone en src-tauri/binaries: prueba omitida");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("vr-ask-{}", random_hex(4)));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        write(&src.join("nuevo.txt"), "nuevo");
+        write(&src.join("igual.txt"), "igual");
+        write(&src.join("a.txt"), "origen a, más largo");
+        write(&src.join("sub/b c.txt"), "origen b, más largo");
+        write(&src.join("d.txt"), "origen d, más largo");
+        write(&dst.join("a.txt"), "destino a");
+        write(&dst.join("sub/b c.txt"), "destino b");
+        write(&dst.join("d.txt"), "destino d");
+        write(&dst.join("solo.txt"), "solo en el destino");
+        // Same content and date: not a conflict.
+        fs::copy(src.join("igual.txt"), dst.join("igual.txt")).unwrap();
+        let t = fs::metadata(src.join("igual.txt")).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(dst.join("igual.txt")).unwrap().set_modified(t).unwrap();
+
+        let logs: Logs = Arc::new(Mutex::new(LogBuffer::default()));
+        let daemon = Daemon::new(logs, root.join("rcd.pid"));
+        let jobs = Jobs::load(root.join("jobs.json"));
+        let task = Task {
+            name: "prueba".into(),
+            mode: "copy".into(),
+            src: Loc { fs: src.display().to_string(), path: String::new() },
+            dst: Loc { fs: dst.display().to_string(), path: String::new() },
+            on_existing: "ask".into(),
+            ask_when: "live".into(),
+            ..Default::default()
+        };
+        task.validate().unwrap();
+        let rec = jobs.start_process(&daemon, &binary, &Settings::default(), task.process_job("task", &root.join("logs"))).unwrap();
+        let rec = wait(&jobs, &rec.uid);
+        assert!(rec.success, "{}", rec.error);
+        assert_eq!(fs::read_to_string(dst.join("nuevo.txt")).unwrap(), "nuevo");
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "destino a");
+
+        let set = jobs.conflicts_of(&rec.uid).unwrap();
+        let mut paths: Vec<&str> = set.items.iter().map(|c| c.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["a.txt", "d.txt", "sub/b c.txt"]);
+        assert_eq!(rec.conflicts.as_ref().map(|c| (c.total, c.pending, c.detecting)), Some((3, 3, false)));
+        let log = fs::read_to_string(rec.log_path.as_ref().unwrap()).unwrap();
+        assert!(log.contains("Conflicto, ya existe en el destino: sub/b c.txt"), "{log}");
+
+        let started = jobs
+            .resolve(
+                &daemon,
+                &binary,
+                &Settings::default(),
+                &root.join("resolve"),
+                &rec.uid,
+                vec![("a.txt".into(), "overwrite".into()), ("sub/b c.txt".into(), "both".into()), ("d.txt".into(), "keep".into())],
+            )
+            .unwrap();
+        assert_eq!(started.len(), 2);
+        for j in &started {
+            let j = wait(&jobs, &j.uid);
+            assert!(j.success, "{}", j.error);
+            assert_eq!(j.parent_uid.as_deref(), Some(rec.uid.as_str()));
+        }
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "origen a, más largo");
+        assert_eq!(fs::read_to_string(dst.join("d.txt")).unwrap(), "destino d");
+        assert_eq!(fs::read_to_string(dst.join("sub/b c.txt")).unwrap(), "origen b, más largo");
+        let renamed: Vec<String> = fs::read_dir(dst.join("sub")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+        let old = renamed.iter().find(|n| n.starts_with("b c (anterior ") && n.ends_with(").txt")).expect("copia anterior");
+        assert_eq!(fs::read_to_string(dst.join("sub").join(old)).unwrap(), "destino b");
+        assert_eq!(jobs.get(&rec.uid).unwrap().conflicts.map(|c| c.pending), Some(0));
+        // Nothing left in the temporary lists.
+        assert_eq!(fs::read_dir(root.join("resolve")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(root);
     }
 }
