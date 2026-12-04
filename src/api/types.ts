@@ -16,6 +16,7 @@ export interface Settings {
   notifyOnFinish: boolean;
   /** Explorer copies and moves: what to do with files that already exist in the destination. */
   explorerOnExisting: ExistingPolicy;
+  explorerAskWhen: AskWhen;
 }
 
 /**

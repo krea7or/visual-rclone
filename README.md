@@ -10,7 +10,9 @@ Interfaz de escritorio para [rclone](https://rclone.org) en macOS y Windows.
   generan a partir de `config/providers`, así que admite todos los tipos de rclone, incluido el
   inicio de sesión en el navegador (OAuth) de Google Drive, OneDrive, Dropbox y otros.
 - **Explorador** de dos paneles (equipo local y remotos): copiar y mover con botones o
-  arrastrando (Alt/⌥ mueve), crear carpetas, renombrar, eliminar y ver el espacio libre.
+  arrastrando (Alt/⌥ mueve), crear carpetas, renombrar, eliminar y ver el espacio libre. Con
+  «Preguntarme» (en Ajustes), los archivos que arrastras y ya existen en el destino se deciden
+  antes de empezar, y las carpetas que ya existen se fusionan dejando sus conflictos para decidir.
 - **Tareas** guardadas (copiar, sincronizar, mover) con filtros. Al copiar o mover se elige qué
   hacer con lo que ya existe en el destino: sobrescribirlo si cambió, no sobrescribirlo nunca,
   solo si el origen es más reciente o **preguntarme**. Con «Preguntarme» se copia todo lo nuevo y

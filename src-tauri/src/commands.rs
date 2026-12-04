@@ -91,6 +91,19 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
             Ok(Value::Null)
         }
 
+        "explorer_transfer" => {
+            let ask_when = state.settings().explorer_ask_when;
+            let job = Task::explorer_transfer(
+                arg_str(&args, "kind")?,
+                arg_str(&args, "src")?,
+                arg_str(&args, "dst")?,
+                arg_str(&args, "label")?,
+                &ask_when,
+            )?;
+            let binary = state.daemon.status().binary.ok_or("rclone no está disponible")?;
+            to_value(state.jobs.start_process(&state.daemon, &binary, &state.settings(), job)?)
+        }
+
         // ---- Tasks ----
         "tasks_list" => to_value(state.tasks.all_with_next_run(&state.log_dir)),
         "task_log_dir" => Ok(json!(state.log_dir.display().to_string())),

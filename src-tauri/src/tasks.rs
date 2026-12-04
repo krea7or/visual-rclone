@@ -235,6 +235,28 @@ impl Task {
         }
     }
 
+    /// A copy or move from the explorer that asks about existing files: it runs as
+    /// its own process, like a task, so that its conflicts can be found. No log file.
+    pub fn explorer_transfer(kind: &str, src: &str, dst: &str, label: &str, ask_when: &str) -> Result<ProcessJob, String> {
+        let t = Task {
+            name: label.to_string(),
+            mode: kind.to_string(),
+            src: Loc { fs: src.to_string(), path: String::new() },
+            dst: Loc { fs: dst.to_string(), path: String::new() },
+            create_empty_dirs: true,
+            on_existing: "ask".into(),
+            ask_when: ask_when.to_string(),
+            ..Default::default()
+        };
+        if !matches!(kind, "copy" | "move") {
+            return Err(format!("Operación desconocida: {kind}"));
+        }
+        t.validate()?;
+        let mut job = t.process_job("explorer", Path::new(""));
+        job.log = None;
+        Ok(job)
+    }
+
     /// With "ask", the dry run that finds conflicts while the task copies the rest.
     pub fn detect(&self) -> Option<Detect> {
         (self.existing_policy() == "ask").then(|| Detect {
@@ -541,6 +563,17 @@ mod tests {
         assert_eq!(d.ask_when, "end");
         t.on_existing = "whatever".into();
         assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn explorer_transfers_ask_without_a_log() {
+        let j = Task::explorer_transfer("move", "/Users/ana/Fotos", "drive:Fotos", "Mover Fotos", "live").unwrap();
+        assert_eq!(j.args[..5], ["move", "/Users/ana/Fotos", "drive:Fotos", "--ignore-existing", "--create-empty-src-dirs"]);
+        assert!(j.log.is_none());
+        assert_eq!(j.origin, "explorer");
+        assert_eq!(j.detect.unwrap().ask_when, "live");
+        assert!(Task::explorer_transfer("sync", "/a", "/b", "x", "end").is_err());
+        assert!(Task::explorer_transfer("copy", "/a", "/a", "x", "end").is_err());
     }
 
     #[test]

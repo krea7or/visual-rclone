@@ -179,15 +179,30 @@ export type TransferKind = "copy" | "move";
  * move never overwrites instead: what isn't moved stays in the source.
  */
 export function existingConfig(kind: TransferKind, policy: ExistingPolicy | undefined): Record<string, unknown> {
-  if (policy === "skip" || (policy === "newer" && kind === "move")) return { IgnoreExisting: true };
+  if (policy === "skip" || policy === "ask" || (policy === "newer" && kind === "move")) return { IgnoreExisting: true };
   if (policy === "newer") return { UpdateOlder: true };
   return {};
 }
 
+/**
+ * "Keep both": the destination's file is renamed to "name (anterior 2026-12-04 1530).ext"
+ * and the source's takes its name. Same suffix as conflicts.rs (no ":" for Windows).
+ */
+export function keepBothConfig(): Record<string, unknown> {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}${p(d.getMinutes())}`;
+  return { Suffix: ` (anterior ${stamp})`, SuffixKeepExtension: true };
+}
+
+/** Destination path of an item copied or moved into `dst`. */
+export function targetPath(item: ListItem, dst: Location): string {
+  return joinPath(dst.path, item.Name);
+}
+
 /** rc method + params that copy or move one item into a destination directory. */
-export function transferParams(kind: TransferKind, src: Location, item: ListItem, dst: Location, policy?: ExistingPolicy) {
+export function transferParams(kind: TransferKind, src: Location, item: ListItem, dst: Location, config: Record<string, unknown> = {}) {
   const dstPath = joinPath(dst.path, item.Name);
-  const config = existingConfig(kind, policy);
   const extra = Object.keys(config).length ? { _config: config } : {};
   if (item.IsDir) {
     return {

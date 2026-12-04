@@ -47,9 +47,9 @@ async function pool<T>(items: T[], fn: (t: T) => Promise<void>, onDone?: (n: num
   await Promise.all(Array.from({ length: Math.min(STAT_CONCURRENCY, items.length) }, worker));
 }
 
-const time = (i: ListItem | null | undefined) => (i ? new Date(i.ModTime).getTime() : NaN);
+export const time = (i: ListItem | null | undefined) => (i ? new Date(i.ModTime).getTime() : NaN);
 
-function Side({ label, item, newer }: { label: string; item: ListItem | null | undefined; newer: boolean }) {
+export function Side({ label, item, newer }: { label: string; item: ListItem | null | undefined; newer: boolean }) {
   return (
     <span className={`conflict-side${newer ? " newer" : ""}`}>
       <span className="muted">{label}</span>{" "}
@@ -312,6 +312,9 @@ export function ConflictsDialog({ uid, onClose }: { uid: string; onClose: () => 
  */
 export function ConflictsHost() {
   const { jobs, conflictsUid, openConflicts } = useApp();
+  // Runs from earlier sessions wait in Transferencias; they don't open by themselves.
+  // (A short run can finish between two refreshes, so "seen running" isn't enough.)
+  const sessionStart = useRef(Date.now());
   const seenRunning = useRef(new Set<string>());
   const opened = useRef(new Set<string>());
 
@@ -324,7 +327,8 @@ export function ConflictsHost() {
     if (conflictsUid) return;
     const due = jobs.find((j) => {
       const c = j.conflicts;
-      if (!c || c.pending === 0 || opened.current.has(j.uid) || !seenRunning.current.has(j.uid)) return false;
+      const thisSession = seenRunning.current.has(j.uid) || j.startedAt >= sessionStart.current;
+      if (!c || c.pending === 0 || opened.current.has(j.uid) || !thisSession) return false;
       return c.askWhen === "live" || (j.finished && !c.detecting);
     });
     if (due) openConflicts(due.uid);

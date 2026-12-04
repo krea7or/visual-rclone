@@ -18,6 +18,8 @@ pub struct Settings {
     /// Explorer copies and moves: what to do with files that already exist in the
     /// destination and differ (same values as `Task::on_existing`).
     pub explorer_on_existing: String,
+    /// With "ask": "live" or "end", as in `Task::ask_when`.
+    pub explorer_ask_when: String,
 }
 
 impl Default for Settings {
@@ -29,6 +31,7 @@ impl Default for Settings {
             close_to_tray: true,
             notify_on_finish: true,
             explorer_on_existing: "overwrite".into(),
+            explorer_ask_when: "end".into(),
         }
     }
 }

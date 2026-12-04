@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { call, errorText } from "../../api/backend";
-import { deleteItem, localRoots, mkdir, renameItem, type ListItem, type Location, type TransferKind } from "../../api/rclone";
-import type { LocalRoot, Settings } from "../../api/types";
+import { deleteItem, existingConfig, keepBothConfig, listDir, localRoots, mkdir, renameItem, type ListItem, type Location, type TransferKind } from "../../api/rclone";
+import type { ConflictAction, ExistingPolicy, LocalRoot, Settings } from "../../api/types";
 import { useApp } from "../../app/store";
 import { TextPrompt } from "../../components/TextPrompt";
 import { plural } from "../../lib/format";
 import type { Side } from "./explorerNav";
 import { Pane, type DragPayload } from "./Pane";
-import { runTransfers } from "./transfer";
+import { ExistingPrompt, looksDifferent, type Clash } from "./ExistingPrompt";
+import { runTransfers, type TransferPlan } from "./transfer";
 import { usePane, type PaneState } from "./usePane";
 
 type Prompt =
@@ -23,6 +24,7 @@ export function ExplorerPage() {
   const [active, setActive] = useState<Side>("left");
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [running, setRunning] = useState(0);
+  const [existingAsk, setExistingAsk] = useState<{ kind: TransferKind; clashes: Clash[]; resolve: (r: Record<string, ConflictAction> | null) => void } | null>(null);
   const dragRef = useRef<DragPayload | null>(null);
 
   useEffect(() => {
@@ -48,19 +50,56 @@ export function ExplorerPage() {
     );
   }
 
+  /**
+   * "Preguntarme": files whose name is already taken in the destination are asked
+   * about before starting; folders that already exist there are merged by a process
+   * that leaves existing files alone and lists them as conflicts. Null = cancelled.
+   */
+  const askPlans = async (kind: TransferKind, items: ListItem[], dst: Location): Promise<TransferPlan[] | null> => {
+    const existing = await listDir(dst).catch(() => [] as ListItem[]);
+    const byName = new Map(existing.map((e) => [e.Name, e]));
+    const clashes: Clash[] = items.flatMap((item) => {
+      const e = byName.get(item.Name);
+      return !item.IsDir && e && !e.IsDir && looksDifferent(item, e) ? [{ item, existing: e }] : [];
+    });
+    let choices: Record<string, ConflictAction> = {};
+    if (clashes.length) {
+      const r = await new Promise<Record<string, ConflictAction> | null>((resolve) => setExistingAsk({ kind, clashes, resolve }));
+      setExistingAsk(null);
+      if (!r) return null;
+      choices = r;
+    }
+    const plans: TransferPlan[] = [];
+    for (const item of items) {
+      if (item.IsDir) {
+        plans.push(byName.get(item.Name)?.IsDir ? { item, process: true } : { item, config: {} });
+        continue;
+      }
+      const c = choices[item.Path];
+      if (c === "keep") continue;
+      // Without a clash rclone copies it, or skips it if it is the same file.
+      plans.push({ item, config: c === "both" ? keepBothConfig() : {} });
+    }
+    return plans;
+  };
+
   const transfer = async (kind: TransferKind, from: Side, items: ListItem[], to: Side, target: ListItem | null) => {
     const src = paneOf(from).loc;
     const dstPane = paneOf(to).loc;
     if (!src || !dstPane || !items.length) return;
     const dst: Location = target ? { fs: dstPane.fs, path: target.Path } : dstPane;
+    // Read at each transfer so a change in Ajustes applies right away.
+    const policy: ExistingPolicy = await call<Settings>("settings_get").then((s) => s.explorerOnExisting || "overwrite", () => "overwrite");
+    const plans = policy === "ask" ? await askPlans(kind, items, dst) : items.map((item) => ({ item, config: existingConfig(kind, policy) }));
+    if (!plans) return;
+    if (!plans.length) return toast("No hay nada que transferir: se conservan los archivos del destino.");
     const verb = kind === "copy" ? "Copiando" : "Moviendo";
-    toast(`${verb} ${plural(items.length, "elemento", "elementos")}…`);
+    toast(`${verb} ${plural(plans.length, "elemento", "elementos")}…`);
     setRunning((n) => n + 1);
     try {
-      // Read at each transfer so a change in Ajustes applies right away.
-      const policy = await call<Settings>("settings_get").then((s) => s.explorerOnExisting, () => undefined);
-      const r = await runTransfers(kind, src, items, dst, policy);
-      if (r.failed.length === 0) toast(`${kind === "copy" ? "Copiado" : "Movido"}: ${plural(r.ok, "elemento", "elementos")}`, "ok");
+      const r = await runTransfers(kind, src, plans, dst);
+      const conflicts = r.conflicts ? `. ${plural(r.conflicts, "archivo ya existía", "archivos ya existían")} y espera${r.conflicts === 1 ? "" : "n"} tu decisión en Transferencias` : "";
+      if (r.failed.length === 0) toast(`${kind === "copy" ? "Copiado" : "Movido"}: ${plural(r.ok, "elemento", "elementos")}${conflicts}`, r.conflicts ? "info" : "ok");
       else toast(`${r.failed.length} con error. ${r.failed[0].name}: ${r.failed[0].error}`, "error");
     } finally {
       setRunning((n) => n - 1);
@@ -164,6 +203,7 @@ export function ExplorerPage() {
         />
       </div>
 
+      {existingAsk && <ExistingPrompt kind={existingAsk.kind} clashes={existingAsk.clashes} onDone={existingAsk.resolve} />}
       {prompt?.kind === "mkdir" && (
         <TextPrompt
           title="Nueva carpeta"

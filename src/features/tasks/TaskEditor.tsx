@@ -33,7 +33,7 @@ export const EXISTING_INFO: Record<ExistingPolicy, { label: string; short: strin
   ask: {
     label: "Preguntarme",
     short: "Pregunta",
-    help: "Se copia todo lo nuevo. Los archivos que ya existen y son distintos no se tocan: quedan como conflictos para que decidas si sobrescribirlos, conservar el del destino o conservar ambos, mientras la tarea sigue o al terminar.",
+    help: "Se copia todo lo nuevo. Los archivos que ya existen y son distintos no se tocan: quedan como conflictos para que decidas si sobrescribirlos, conservar el del destino o conservar ambos, mientras se copia el resto o al terminar.",
   },
 };
 

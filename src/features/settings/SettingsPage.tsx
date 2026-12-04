@@ -3,7 +3,7 @@ import { FolderOpen } from "lucide-react";
 import { call, errorText, inTauri } from "../../api/backend";
 import type { ExistingPolicy, Settings } from "../../api/types";
 import { useApp } from "../../app/store";
-import { EXISTING_INFO } from "../tasks/TaskEditor";
+import { AskWhenEditor, EXISTING_INFO } from "../tasks/TaskEditor";
 
 async function pickFile(title: string): Promise<string | null> {
   if (!inTauri) return null;
@@ -32,7 +32,7 @@ export function SettingsPage() {
   };
 
   /** App preferences apply at once; they don't need an rclone restart. */
-  const setPref = async <K extends "closeToTray" | "notifyOnFinish" | "explorerOnExisting">(k: K, v: Settings[K]) => {
+  const setPref = async <K extends "closeToTray" | "notifyOnFinish" | "explorerOnExisting" | "explorerAskWhen">(k: K, v: Settings[K]) => {
     if (!settings) return;
     const next = { ...settings, [k]: v };
     setSettings(next);
@@ -127,7 +127,7 @@ export function SettingsPage() {
         <div className="field">
           <span className="field-label">Si un archivo ya existe en el destino</span>
           <div className="segmented">
-            {(["overwrite", "skip", "newer"] as ExistingPolicy[]).map((p) => (
+            {(Object.keys(EXISTING_INFO) as ExistingPolicy[]).map((p) => (
               <button key={p} type="button" className={settings.explorerOnExisting === p ? "on" : ""} aria-pressed={settings.explorerOnExisting === p} onClick={() => setPref("explorerOnExisting", p)}>
                 {EXISTING_INFO[p].label}
               </button>
@@ -135,9 +135,13 @@ export function SettingsPage() {
           </div>
           <span className="field-help">
             {EXISTING_INFO[settings.explorerOnExisting]?.help} Se aplica al copiar y mover con los botones o arrastrando.
+            {settings.explorerOnExisting === "ask" && " Para los archivos que arrastras se pregunta antes de empezar; para lo que hay dentro de las carpetas, en la ventana de conflictos."}
             {settings.explorerOnExisting !== "overwrite" && " Al mover, lo que no se copia se queda en el origen."}
           </span>
         </div>
+        {settings.explorerOnExisting === "ask" && (
+          <AskWhenEditor value={settings.explorerAskWhen || "end"} onChange={(w) => setPref("explorerAskWhen", w)} />
+        )}
       </fieldset>
 
       <fieldset className="form section-gap">
