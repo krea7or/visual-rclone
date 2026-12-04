@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { call, errorText, inTauri } from "../../api/backend";
-import type { LogLevel, Schedule, ScheduleKind, Task, TaskLog, TaskMode } from "../../api/types";
+import type { ExistingPolicy, LogLevel, Schedule, ScheduleKind, Task, TaskLog, TaskMode } from "../../api/types";
 import { useApp } from "../../app/store";
 import { LocationPicker } from "../../components/LocationPicker";
 import { Modal } from "../../components/Modal";
@@ -12,6 +12,30 @@ export const MODE_INFO: Record<TaskMode, { label: string; help: string }> = {
   move: { label: "Mover", help: "Copia al destino y después borra los archivos del origen." },
   check: { label: "Comparar", help: "Comprueba si el origen y el destino tienen los mismos archivos. No cambia nada en ninguno de los dos." },
 };
+
+/** Choices for files that already exist in the destination, shared with Ajustes (explorer). */
+export const EXISTING_INFO: Record<ExistingPolicy, { label: string; short: string; help: string }> = {
+  overwrite: {
+    label: "Sobrescribir si cambió",
+    short: "Sobrescribe",
+    help: "Si un archivo ya está en el destino y es distinto, se reemplaza por el del origen. Lo que es igual no se vuelve a copiar.",
+  },
+  skip: {
+    label: "No sobrescribir",
+    short: "No sobrescribe",
+    help: "Solo se copia lo que no existe en el destino; lo que ya está ahí no se toca nunca, aunque sea distinto.",
+  },
+  newer: {
+    label: "Solo si el origen es más reciente",
+    short: "Solo más recientes",
+    help: "Un archivo del destino solo se reemplaza si el del origen tiene una fecha de modificación más reciente. Respeta lo que se haya editado en el destino.",
+  },
+};
+
+/** Policies that make sense for a mode: moving with --update would delete sources it didn't copy. */
+export function existingChoices(mode: TaskMode): ExistingPolicy[] {
+  return mode === "move" ? ["overwrite", "skip"] : ["overwrite", "skip", "newer"];
+}
 
 /** The verb used in default log names, e.g. "Fotos-sincronizar.log". */
 const MODE_WORD: Record<TaskMode, string> = { copy: "copiar", sync: "sincronizar", move: "mover", check: "comparar" };
@@ -55,6 +79,7 @@ export function emptyTask(): Task {
     filters: [],
     checksum: false,
     createEmptyDirs: true,
+    onExisting: "overwrite",
     schedule: null,
     lastRun: null,
     oneWay: false,
@@ -190,9 +215,29 @@ function ScheduleEditor({ value, onChange }: { value: Schedule | null; onChange:
   );
 }
 
+function ExistingEditor({ mode, value, onChange }: { mode: TaskMode; value: ExistingPolicy; onChange: (p: ExistingPolicy) => void }) {
+  return (
+    <div className="field">
+      <span className="field-label">Si el archivo ya existe en el destino</span>
+      <div className="segmented">
+        {existingChoices(mode).map((p) => (
+          <button key={p} type="button" className={value === p ? "on" : ""} aria-pressed={value === p} onClick={() => onChange(p)}>
+            {EXISTING_INFO[p].label}
+          </button>
+        ))}
+      </div>
+      <span className="field-help">
+        {EXISTING_INFO[value].help}
+        {mode === "move" && value === "skip" && " Al mover, esos archivos se quedan en el origen."}
+      </span>
+    </div>
+  );
+}
+
 export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClose: () => void; onSaved: (t: Task) => void }) {
   const { toast } = useApp();
-  const [task, setTask] = useState<Task>(initial);
+  // Tasks saved before this option existed have no value: they overwrite.
+  const [task, setTask] = useState<Task>({ ...initial, onExisting: initial.onExisting || "overwrite" });
   const [filters, setFilters] = useState(initial.filters.join("\n"));
   // The log name follows the source folder and the task type until the user types their own.
   const [autoName, setAutoName] = useState(!initial.log.file || initial.log.file === defaultLogName(initial));
@@ -250,7 +295,12 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
           <span className="field-label">Qué hacer</span>
           <div className="segmented">
             {(Object.keys(MODE_INFO) as TaskMode[]).map((m) => (
-              <button key={m} type="button" className={task.mode === m ? "on" : ""} onClick={() => setTask({ ...task, mode: m })}>
+              <button
+                key={m}
+                type="button"
+                className={task.mode === m ? "on" : ""}
+                onClick={() => setTask({ ...task, mode: m, onExisting: existingChoices(m).includes(task.onExisting) ? task.onExisting : "skip" })}
+              >
                 {MODE_INFO[m].label}
               </button>
             ))}
@@ -277,6 +327,10 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
                 : "Busca lo que falta en cada carpeta y los archivos que son distintos."}
             </span>
           </div>
+        )}
+
+        {(task.mode === "copy" || task.mode === "move") && (
+          <ExistingEditor mode={task.mode} value={task.onExisting} onChange={(onExisting) => setTask({ ...task, onExisting })} />
         )}
 
         <label className="field">

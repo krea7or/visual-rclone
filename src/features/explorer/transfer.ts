@@ -1,6 +1,6 @@
 import { call } from "../../api/backend";
 import { fullPath, transferParams, type ListItem, type Location, type TransferKind } from "../../api/rclone";
-import type { JobRecord } from "../../api/types";
+import type { ExistingPolicy, JobRecord } from "../../api/types";
 
 export interface TransferOutcome {
   ok: number;
@@ -13,11 +13,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * Starts one tracked job per item (visible in Transferencias) and resolves
  * when all of them have finished.
  */
-export async function runTransfers(kind: TransferKind, src: Location, items: ListItem[], dst: Location): Promise<TransferOutcome> {
+export async function runTransfers(kind: TransferKind, src: Location, items: ListItem[], dst: Location, policy?: ExistingPolicy): Promise<TransferOutcome> {
   const started: { name: string; uid: string }[] = [];
   const failed: TransferOutcome["failed"] = [];
   for (const item of items) {
-    const { method, params } = transferParams(kind, src, item, dst);
+    const { method, params } = transferParams(kind, src, item, dst, policy);
     try {
       const job = await call<JobRecord>("job_start", {
         label: `${kind === "copy" ? "Copiar" : "Mover"} ${item.Name}`,

@@ -11,7 +11,9 @@ Interfaz de escritorio para [rclone](https://rclone.org) en macOS y Windows.
   inicio de sesión en el navegador (OAuth) de Google Drive, OneDrive, Dropbox y otros.
 - **Explorador** de dos paneles (equipo local y remotos): copiar y mover con botones o
   arrastrando (Alt/⌥ mueve), crear carpetas, renombrar, eliminar y ver el espacio libre.
-- **Tareas** guardadas (copiar, sincronizar, mover) con filtros. Antes de sincronizar o mover se
+- **Tareas** guardadas (copiar, sincronizar, mover) con filtros. Al copiar o mover se elige qué
+  hacer con lo que ya existe en el destino: sobrescribirlo si cambió, no sobrescribirlo nunca o
+  solo si el origen es más reciente (el explorador tiene la misma opción en Ajustes). Antes de sincronizar o mover se
   muestra una vista previa real (`rclone --dry-run`) con lo que se copiará y lo que se borrará.
 - **Programación**: cada cierto tiempo, cada día o algunos días a una hora. Si la app estaba
   cerrada a esa hora, la tarea se ejecuta al abrirla.

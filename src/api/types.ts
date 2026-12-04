@@ -14,7 +14,15 @@ export interface Settings {
   extraFlags: string;
   closeToTray: boolean;
   notifyOnFinish: boolean;
+  /** Explorer copies and moves: what to do with files that already exist in the destination. */
+  explorerOnExisting: ExistingPolicy;
 }
+
+/**
+ * What to do with a file that already exists in the destination and is different:
+ * overwrite it (rclone's default), never overwrite, or only when the source is newer.
+ */
+export type ExistingPolicy = "overwrite" | "skip" | "newer";
 
 export interface LogLine {
   seq: number;
@@ -139,6 +147,8 @@ export interface Task {
   filters: string[];
   checksum: boolean;
   createEmptyDirs: boolean;
+  /** Copy and move only. */
+  onExisting: ExistingPolicy;
   schedule: Schedule | null;
   lastRun: LastRun | null;
   /** Compare only: just check that everything in the source is in the destination. */

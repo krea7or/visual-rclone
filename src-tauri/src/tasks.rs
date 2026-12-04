@@ -16,6 +16,11 @@ use crate::tasklog::{LEVELS, LogTarget, run_level};
 
 const PREVIEW_LIMIT: usize = 5000;
 
+/// Policies for files that already exist in the destination and differ:
+/// "overwrite" (rclone's default), "skip" (`--ignore-existing`) and
+/// "newer" (`--update`: only when the source is more recent).
+pub const ON_EXISTING: [&str; 3] = ["overwrite", "skip", "newer"];
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Loc {
@@ -98,6 +103,9 @@ pub struct Task {
     pub filters: Vec<String>,
     pub checksum: bool,
     pub create_empty_dirs: bool,
+    /// Copy and move only: what to do with a file that already exists in the
+    /// destination and is different. See `ON_EXISTING`; empty means "overwrite".
+    pub on_existing: String,
     /// Compare only: just check that everything in the source is in the destination.
     pub one_way: bool,
     pub log: TaskLog,
@@ -138,6 +146,14 @@ impl Task {
         if file.contains('/') || file.contains('\\') || (!file.is_empty() && safe_file_name(file).is_empty()) {
             return Err("El nombre del archivo de registro no puede llevar carpetas: elige la carpeta aparte.".into());
         }
+        let policy = self.on_existing.trim();
+        if !policy.is_empty() && !ON_EXISTING.contains(&policy) {
+            return Err(format!("Opción desconocida para archivos existentes: {policy}"));
+        }
+        // `rclone move --update` deletes the source when the destination is newer.
+        if self.mode == "move" && self.existing_policy() == "newer" {
+            return Err("Al mover no se puede usar «Solo si el origen es más reciente»: rclone borraría del origen los archivos que no copia. Elige «No sobrescribir»: lo que ya existe se queda en el origen.".into());
+        }
         for f in &self.filters {
             let f = f.trim();
             if !f.is_empty() && !(f.starts_with("+ ") || f.starts_with("- ")) {
@@ -145,6 +161,15 @@ impl Task {
             }
         }
         Ok(())
+    }
+
+    /// The policy for files that already exist in the destination. Only copy and
+    /// move have one: sync must leave the destination identical to the source.
+    pub fn existing_policy(&self) -> &str {
+        match (self.mode.as_str(), self.on_existing.trim()) {
+            ("copy" | "move", p) if !p.is_empty() => p,
+            _ => "overwrite",
+        }
     }
 
     fn rules(&self) -> Vec<String> {
@@ -218,6 +243,11 @@ impl Task {
         }
         if self.checksum {
             a.push("--checksum".into());
+        }
+        match self.existing_policy() {
+            "skip" => a.push("--ignore-existing".into()),
+            "newer" => a.push("--update".into()),
+            _ => {}
         }
         if self.create_empty_dirs {
             a.push("--create-empty-src-dirs".into());
@@ -467,6 +497,28 @@ mod tests {
         assert_eq!(&a[4..6], ["--combined", "-"]);
         let i = a.iter().position(|x| x == "--log-level").unwrap();
         assert_eq!(a[i + 1], "NOTICE");
+    }
+
+    #[test]
+    fn existing_file_policies() {
+        let mut t = task("copy", "/Users/ana", "Fotos");
+        assert_eq!(t.cli_args(), ["copy", "/Users/ana/Fotos", "b:"]);
+        t.on_existing = "skip".into();
+        assert_eq!(t.cli_args(), ["copy", "/Users/ana/Fotos", "b:", "--ignore-existing"]);
+        t.on_existing = "newer".into();
+        assert_eq!(t.cli_args(), ["copy", "/Users/ana/Fotos", "b:", "--update"]);
+        assert!(t.validate().is_ok());
+        // Sync ignores the policy: it must leave the destination identical.
+        t.mode = "sync".into();
+        assert_eq!(t.cli_args(), ["sync", "/Users/ana/Fotos", "b:"]);
+        // Move with --update would delete sources it didn't copy.
+        t.mode = "move".into();
+        assert!(t.validate().is_err());
+        t.on_existing = "skip".into();
+        assert!(t.validate().is_ok());
+        assert_eq!(t.cli_args(), ["move", "/Users/ana/Fotos", "b:", "--ignore-existing", "--delete-empty-src-dirs"]);
+        t.on_existing = "whatever".into();
+        assert!(t.validate().is_err());
     }
 
     #[test]

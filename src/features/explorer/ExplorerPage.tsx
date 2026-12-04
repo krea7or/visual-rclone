@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
-import { errorText } from "../../api/backend";
+import { call, errorText } from "../../api/backend";
 import { deleteItem, localRoots, mkdir, renameItem, type ListItem, type Location, type TransferKind } from "../../api/rclone";
-import type { LocalRoot } from "../../api/types";
+import type { LocalRoot, Settings } from "../../api/types";
 import { useApp } from "../../app/store";
 import { TextPrompt } from "../../components/TextPrompt";
 import { plural } from "../../lib/format";
@@ -57,7 +57,9 @@ export function ExplorerPage() {
     toast(`${verb} ${plural(items.length, "elemento", "elementos")}…`);
     setRunning((n) => n + 1);
     try {
-      const r = await runTransfers(kind, src, items, dst);
+      // Read at each transfer so a change in Ajustes applies right away.
+      const policy = await call<Settings>("settings_get").then((s) => s.explorerOnExisting, () => undefined);
+      const r = await runTransfers(kind, src, items, dst, policy);
       if (r.failed.length === 0) toast(`${kind === "copy" ? "Copiado" : "Movido"}: ${plural(r.ok, "elemento", "elementos")}`, "ok");
       else toast(`${r.failed.length} con error. ${r.failed[0].name}: ${r.failed[0].error}`, "error");
     } finally {

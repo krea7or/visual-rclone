@@ -15,6 +15,9 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Show a system notification when a job finishes.
     pub notify_on_finish: bool,
+    /// Explorer copies and moves: what to do with files that already exist in the
+    /// destination and differ (same values as `Task::on_existing`).
+    pub explorer_on_existing: String,
 }
 
 impl Default for Settings {
@@ -25,6 +28,7 @@ impl Default for Settings {
             extra_flags: String::new(),
             close_to_tray: true,
             notify_on_finish: true,
+            explorer_on_existing: "overwrite".into(),
         }
     }
 }

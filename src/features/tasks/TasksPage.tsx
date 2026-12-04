@@ -7,7 +7,7 @@ import { useApp } from "../../app/store";
 import { formatDate } from "../../lib/format";
 import { CompareDialog } from "./CompareDialog";
 import { PreviewDialog } from "./PreviewDialog";
-import { MODE_INFO, TaskEditor, emptyTask } from "./TaskEditor";
+import { EXISTING_INFO, MODE_INFO, TaskEditor, emptyTask } from "./TaskEditor";
 
 export function TasksPage() {
   const { toast, confirm, refreshJobs, go, jobs, status } = useApp();
@@ -139,6 +139,9 @@ export function TasksPage() {
                   <div>
                     <span className={`tag ${t.mode === "copy" || t.mode === "check" ? "tag-accent" : "tag-warn"}`}>{MODE_INFO[t.mode].label}</span>
                     {t.mode === "check" && t.oneWay && <span className="tag">Un sentido</span>}
+                    {(t.mode === "copy" || t.mode === "move") && t.onExisting && t.onExisting !== "overwrite" && (
+                      <span className="tag" title={EXISTING_INFO[t.onExisting].help}>{EXISTING_INFO[t.onExisting].short}</span>
+                    )}
                     {t.filters.length > 0 && <span className="tag">{t.filters.length} filtros</span>}
                   </div>
                   {t.schedule?.enabled && t.nextRun && (

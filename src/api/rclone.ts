@@ -1,5 +1,5 @@
 import { call, rc } from "./backend";
-import type { LocalRoot } from "./types";
+import type { ExistingPolicy, LocalRoot } from "./types";
 
 // ---------- Providers / config ----------
 
@@ -173,9 +173,22 @@ export async function renameItem(fs: string, item: ListItem, newName: string): P
 
 export type TransferKind = "copy" | "move";
 
+/**
+ * rclone options (`_config`) for files that already exist in the destination.
+ * Moving with UpdateOlder would delete sources whose destination is newer, so a
+ * move never overwrites instead: what isn't moved stays in the source.
+ */
+export function existingConfig(kind: TransferKind, policy: ExistingPolicy | undefined): Record<string, unknown> {
+  if (policy === "skip" || (policy === "newer" && kind === "move")) return { IgnoreExisting: true };
+  if (policy === "newer") return { UpdateOlder: true };
+  return {};
+}
+
 /** rc method + params that copy or move one item into a destination directory. */
-export function transferParams(kind: TransferKind, src: Location, item: ListItem, dst: Location) {
+export function transferParams(kind: TransferKind, src: Location, item: ListItem, dst: Location, policy?: ExistingPolicy) {
   const dstPath = joinPath(dst.path, item.Name);
+  const config = existingConfig(kind, policy);
+  const extra = Object.keys(config).length ? { _config: config } : {};
   if (item.IsDir) {
     return {
       method: kind === "copy" ? "sync/copy" : "sync/move",
@@ -184,12 +197,13 @@ export function transferParams(kind: TransferKind, src: Location, item: ListItem
         dstFs: fullPath(dst.fs, dstPath),
         createEmptySrcDirs: true,
         ...(kind === "move" ? { deleteEmptySrcDirs: true } : {}),
+        ...extra,
       },
     };
   }
   return {
     method: kind === "copy" ? "operations/copyfile" : "operations/movefile",
-    params: { srcFs: src.fs, srcRemote: item.Path, dstFs: dst.fs, dstRemote: dstPath },
+    params: { srcFs: src.fs, srcRemote: item.Path, dstFs: dst.fs, dstRemote: dstPath, ...extra },
   };
 }
 

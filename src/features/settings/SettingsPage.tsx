@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { call, errorText, inTauri } from "../../api/backend";
-import type { Settings } from "../../api/types";
+import type { ExistingPolicy, Settings } from "../../api/types";
 import { useApp } from "../../app/store";
+import { EXISTING_INFO } from "../tasks/TaskEditor";
 
 async function pickFile(title: string): Promise<string | null> {
   if (!inTauri) return null;
@@ -31,7 +32,7 @@ export function SettingsPage() {
   };
 
   /** App preferences apply at once; they don't need an rclone restart. */
-  const setPref = async <K extends "closeToTray" | "notifyOnFinish">(k: K, v: boolean) => {
+  const setPref = async <K extends "closeToTray" | "notifyOnFinish" | "explorerOnExisting">(k: K, v: Settings[K]) => {
     if (!settings) return;
     const next = { ...settings, [k]: v };
     setSettings(next);
@@ -120,6 +121,24 @@ export function SettingsPage() {
           {saving ? "Guardando…" : "Guardar y reiniciar rclone"}
         </button>
       </div>
+
+      <fieldset className="form section-gap">
+        <legend>Explorador</legend>
+        <div className="field">
+          <span className="field-label">Si un archivo ya existe en el destino</span>
+          <div className="segmented">
+            {(Object.keys(EXISTING_INFO) as ExistingPolicy[]).map((p) => (
+              <button key={p} type="button" className={settings.explorerOnExisting === p ? "on" : ""} aria-pressed={settings.explorerOnExisting === p} onClick={() => setPref("explorerOnExisting", p)}>
+                {EXISTING_INFO[p].label}
+              </button>
+            ))}
+          </div>
+          <span className="field-help">
+            {EXISTING_INFO[settings.explorerOnExisting]?.help} Se aplica al copiar y mover con los botones o arrastrando.
+            {settings.explorerOnExisting !== "overwrite" && " Al mover, lo que no se copia se queda en el origen."}
+          </span>
+        </div>
+      </fieldset>
 
       <fieldset className="form section-gap">
         <legend>Aplicación</legend>
