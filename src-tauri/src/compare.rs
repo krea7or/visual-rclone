@@ -5,6 +5,8 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+use crate::sharepoint;
+
 /// At most this many paths per list reach the UI; the counts are always complete.
 pub const LIST_LIMIT: usize = 5000;
 /// Per-file reasons ("md5 differ", "sizes differ"…) kept to label the lists.
@@ -44,9 +46,18 @@ pub struct Combined {
     failed: Bucket,
     /// Only the first paths are kept: verifications of a few files need them (issues.rs).
     matching: Bucket,
+    /// One side is on SharePoint: Office files that differ go to `rewritten`.
+    sharepoint: bool,
+    /// Office files that SharePoint rewrote: in both places, not a difference to fix.
+    rewritten: Bucket,
 }
 
 impl Combined {
+    /// A comparison between locations of which one is on SharePoint (or not).
+    pub fn new(sharepoint: bool) -> Self {
+        Self { sharepoint, ..Default::default() }
+    }
+
     pub fn add_line(&mut self, line: &str) {
         // "= path", "+ path"… Note that rclone's "+" means only in the source.
         let Some((sym, path)) = line.split_once(' ') else { return };
@@ -54,6 +65,7 @@ impl Combined {
             "=" => self.matching.push(path),
             "+" => self.missing_on_dst.push(path),
             "-" => self.missing_on_src.push(path),
+            "*" if self.sharepoint && sharepoint::is_office(path) => self.rewritten.push(path),
             "*" => self.differ.push(path),
             "!" => self.failed.push(path),
             _ => {}
@@ -61,7 +73,12 @@ impl Combined {
     }
 
     pub fn total(&self) -> usize {
-        self.matching.count + self.missing_on_dst.count + self.missing_on_src.count + self.differ.count + self.failed.count
+        self.matching.count + self.missing_on_dst.count + self.missing_on_src.count + self.differ.count + self.failed.count + self.rewritten.count
+    }
+
+    /// Office files that SharePoint rewrote, found in both places.
+    pub fn rewritten_count(&self) -> usize {
+        self.rewritten.count
     }
 
     /// Files found the same on both sides (the first `LIST_LIMIT`).
@@ -169,6 +186,7 @@ pub fn finish(c: &Combined, log: &Log, one_way: bool, exited_ok: bool) -> Result
         "missingOnSrc": c.missing_on_src.to_json(r),
         "differ": c.differ.to_json(r),
         "failed": c.failed.to_json(r),
+        "sharepoint": c.rewritten.to_json(r),
         "errors": log.errors,
         "sizeOnly": log.size_only,
     });
@@ -216,6 +234,33 @@ mod tests {
         assert_eq!(c.differ.paths, ["distinto.txt"]);
         assert_eq!(c.failed.paths, ["roto.txt"]);
         assert_eq!(c.total(), 5);
+    }
+
+    /// With SharePoint on one side, Office files that differ are not differences.
+    #[test]
+    fn office_files_rewritten_by_sharepoint_are_apart() {
+        let lines = ["= a.txt", "* informe.docx", "* datos.txt", "+ falta.xlsx"];
+        let mut c = Combined::new(true);
+        for l in lines {
+            c.add_line(l);
+        }
+        assert_eq!((c.differ.paths.as_slice(), c.rewritten.paths.as_slice()), (["datos.txt".to_string()].as_slice(), ["informe.docx".to_string()].as_slice()));
+        assert_eq!(c.missing_on_dst.paths, ["falta.xlsx"]);
+        assert_eq!(c.total(), 4);
+        assert!(c.problems().iter().all(|(_, paths, _)| !paths.iter().any(|p| p == "informe.docx")));
+        let (ok, err, r) = finish(&c, &Log::default(), true, false).unwrap();
+        assert!(!ok);
+        assert_eq!(err, "1 faltan en el destino, 1 distintos");
+        assert_eq!(r["sharepoint"]["count"], 1);
+
+        let mut only = Combined::new(true);
+        for l in ["= a.txt", "* informe.docx"] {
+            only.add_line(l);
+        }
+        assert!(finish(&only, &Log::default(), true, false).unwrap().0);
+        let mut off = Combined::new(false);
+        off.add_line("* informe.docx");
+        assert_eq!(off.differ.count, 1);
     }
 
     #[test]

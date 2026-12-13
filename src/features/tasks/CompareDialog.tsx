@@ -7,14 +7,19 @@ import { Modal } from "../../components/Modal";
 import { formatDuration, plural } from "../../lib/format";
 import { checkProgressText, jobPercent } from "../transfers/progress";
 
-type Tab = "missingOnDst" | "differ" | "missingOnSrc" | "failed";
+type Problem = "missingOnDst" | "differ" | "missingOnSrc" | "failed";
+type Tab = Problem | "sharepoint";
 
 const TAB_LABELS: Record<Tab, string> = {
   missingOnDst: "Faltan en el destino",
   differ: "Distintos",
   missingOnSrc: "Solo en el destino",
   failed: "No comprobados",
+  sharepoint: "Modificados por SharePoint",
 };
+
+const EMPTY: CompareList = { items: [], count: 0 };
+const listOf = (r: CompareResult, t: Tab): CompareList => (t === "sharepoint" ? (r.sharepoint ?? EMPTY) : r[t]);
 
 function ItemList({ list }: { list: CompareList }) {
   return (
@@ -32,23 +37,24 @@ function ItemList({ list }: { list: CompareList }) {
   );
 }
 
-function tabsOf(r: CompareResult): Tab[] {
-  const tabs: Tab[] = ["missingOnDst", "differ", "missingOnSrc", "failed"];
+function problemTabs(r: CompareResult): Problem[] {
+  const tabs: Problem[] = ["missingOnDst", "differ", "missingOnSrc", "failed"];
   return tabs.filter((t) => r[t].count > 0 && !(t === "missingOnSrc" && r.oneWay));
 }
 
 function Result({ result, src, dst }: { result: CompareResult; src: string; dst: string }) {
-  const tabs = tabsOf(result);
+  const rewritten = result.sharepoint?.count ?? 0;
+  const tabs: Tab[] = [...problemTabs(result), ...(rewritten > 0 ? (["sharepoint"] as const) : [])];
   const [tab, setTab] = useState<Tab | undefined>(tabs[0]);
-  const problems = tabs.reduce((n, t) => n + result[t].count, 0);
+  const problems = problemTabs(result).reduce((n, t) => n + result[t].count, 0);
   const clean = problems === 0 && result.errors.length === 0;
 
   return (
     <div className="compare-result">
-      {clean && result.matchCount === 0 && (
+      {clean && result.matchCount + rewritten === 0 && (
         <div className="callout callout-info">{result.oneWay ? "El origen no tiene archivos." : "No hay archivos en ninguna de las dos carpetas."}</div>
       )}
-      {clean && result.matchCount > 0 && (
+      {clean && result.matchCount + rewritten > 0 && (
         <div className="callout callout-ok">
           <strong>{result.oneWay ? "Todo lo del origen ya está en el destino." : "Las dos carpetas tienen los mismos archivos."}</strong>
           <div className="muted small">
@@ -74,6 +80,12 @@ function Result({ result, src, dst }: { result: CompareResult; src: string; dst:
           <div className="muted">{plural(result.matchCount, "archivo es igual", "archivos son iguales")}</div>
         </div>
       )}
+      {rewritten > 0 && (
+        <div className="callout callout-info">
+          <strong>{plural(rewritten, "archivo de Office tiene", "archivos de Office tienen")} otro tamaño o hash, como es de esperar.</strong>{" "}
+          SharePoint añade sus propios metadatos a los documentos de Office al recibirlos, así que nunca coinciden con el original aunque el documento sea el mismo. Están en los dos lados y no cuentan como diferencias.
+        </div>
+      )}
       {result.sizeOnly && (
         <div className="callout callout-warn">
           Estas dos ubicaciones no tienen ninguna suma de comprobación en común, así que solo se compararon los tamaños. Dos archivos con el mismo tamaño pero distinto contenido aparecerían como iguales.
@@ -95,11 +107,11 @@ function Result({ result, src, dst }: { result: CompareResult; src: string; dst:
           <div className="tabs" role="tablist">
             {tabs.map((t) => (
               <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
-                {TAB_LABELS[t]} <span className="num muted">{result[t].count}</span>
+                {TAB_LABELS[t]} <span className="num muted">{listOf(result, t).count}</span>
               </button>
             ))}
           </div>
-          <ItemList list={result[tab]} />
+          <ItemList list={listOf(result, tab)} />
         </div>
       )}
     </div>

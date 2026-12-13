@@ -65,11 +65,12 @@ export interface ConflictSet {
 
 /**
  * Why a file failed: "integrity" (hash or size did not match after the transfer),
- * "changed" (modified while copied), "delete" (could not be deleted from the
+ * "sharepoint" (an Office file that SharePoint rewrote on arrival), "changed" (modified while copied), "delete" (could not be deleted from the
  * destination)… and, from a comparison, "differ", "missing" and "unchecked".
  */
 export type IssueCategory =
   | "integrity"
+  | "sharepoint"
   | "changed"
   | "delete"
   | "permission"
@@ -137,6 +138,8 @@ export interface RemoteSummary {
   name: string;
   type: string;
   provider: string | null;
+  /** OneDrive for Business or a SharePoint library (not a personal OneDrive). */
+  sharepoint?: boolean;
 }
 
 export interface TransferringFile {
@@ -257,6 +260,11 @@ export interface Task {
   lastRun: LastRun | null;
   /** Compare only: just check that everything in the source is in the destination. */
   oneWay: boolean;
+  /**
+   * Copy, sync and move: copy Office files in a second pass without checking their
+   * size or hash, because SharePoint rewrites them on arrival. Missing in older tasks.
+   */
+  officeLenient?: boolean;
   log: TaskLog;
   lastTriggered?: number;
   nextRun?: number | null;
@@ -301,6 +309,8 @@ export interface CompareResult {
   missingOnSrc: CompareList;
   differ: CompareList;
   failed: CompareList;
+  /** Office files that SharePoint rewrote: in both places, not counted as differences. */
+  sharepoint?: CompareList;
   errors: string[];
   /** No hash in common between both sides: only sizes were compared. */
   sizeOnly: boolean;

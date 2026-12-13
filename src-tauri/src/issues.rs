@@ -8,6 +8,8 @@
 //! limited with `--files-from-raw`), verify them (`rclone check` on just those
 //! files, by hash or byte by byte) or ignore them; each retry or verification is a
 //! run of its own whose result goes back to the set. Nothing happens by itself.
+//! Office files that SharePoint rewrote on arrival get a category of their own (see
+//! sharepoint.rs): they are verified by existence and retried without size or hash checks.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +19,7 @@ use std::sync::Mutex;
 
 use crate::compare;
 use crate::settings::{read_json, write_json};
+use crate::sharepoint;
 
 /// Files kept per run; beyond that only the count (the log has the rest).
 pub const MAX_ITEMS: usize = 10_000;
@@ -30,8 +33,8 @@ pub const ACTIONS: [&str; 3] = ["retry", "verify", "ignore"];
 
 /// Kinds of problem, most telling first: when a file fails in several ways, the
 /// first one in this list is the one shown.
-const CATEGORIES: [&str; 12] =
-    ["integrity", "changed", "delete", "permission", "space", "unsupported", "notfound", "network", "differ", "missing", "unchecked", "other"];
+const CATEGORIES: [&str; 13] =
+    ["integrity", "sharepoint", "changed", "delete", "permission", "space", "unsupported", "notfound", "network", "differ", "missing", "unchecked", "other"];
 
 /// Categories that a copy from the source cannot fix (a file the destination could not delete).
 pub fn fixable(category: &str) -> bool {
@@ -109,6 +112,8 @@ pub struct IssueSet {
     pub src: String,
     pub dst: String,
     pub log_path: Option<String>,
+    /// The source or the destination is on SharePoint (see sharepoint.rs).
+    pub sharepoint: bool,
     /// Errors not tied to one file: a folder that could not be read, a remote that did not answer…
     pub general: Vec<String>,
     /// Files with errors beyond `MAX_ITEMS`, not listed.
@@ -155,6 +160,8 @@ pub struct Collector {
     /// Files that arrived. Only tracked for retries, which list a few files: a full
     /// run could copy millions.
     done: Option<HashSet<String>>,
+    /// Files beyond `MAX_ITEMS` that `transferred` already counted in `more`.
+    overflow: HashSet<String>,
 }
 
 impl Collector {
@@ -168,27 +175,7 @@ impl Collector {
         let (level, msg, object) = (s("level"), s("msg").trim(), s("object"));
         let is_file = !object.is_empty() && s("objectType").contains("Object");
         match level {
-            "error" | "critical" if is_file => {
-                if let Some(done) = &mut self.done {
-                    done.remove(object);
-                }
-                let category = classify(msg);
-                match self.index.get(object) {
-                    Some(&k) => {
-                        let it = &mut self.items[k];
-                        if it.status == "gone" || rank(category) <= rank(&it.category) {
-                            it.category = category.into();
-                            it.message = msg.into();
-                            it.status.clear();
-                        }
-                    }
-                    None if self.items.len() < MAX_ITEMS => {
-                        self.index.insert(object.to_string(), self.items.len());
-                        self.items.push(Issue { path: object.into(), category: category.into(), message: msg.into(), attempts: 1, ..Default::default() });
-                    }
-                    None => self.more += 1,
-                }
-            }
+            "error" | "critical" if is_file => self.file_error(object, msg),
             "error" | "critical" => {
                 // "Attempt 1/3 failed with 2 errors and: …" only repeats the last error.
                 if msg.starts_with("Attempt ") {
@@ -199,16 +186,58 @@ impl Collector {
                     self.general.push(line);
                 }
             }
-            "info" if is_file && is_transfer_done(msg) => {
-                if let Some(done) = &mut self.done {
-                    done.insert(object.to_string());
+            "info" if is_file && is_transfer_done(msg) => self.file_done(object),
+            _ => {}
+        }
+    }
+
+    /// One entry of rclone's `core/transferred`, for the explorer's jobs in the rcd,
+    /// which have no log of their own. rclone keeps only the latest entries and the
+    /// list is read again on every pass, so the same entry can come more than once:
+    /// applying it again changes nothing.
+    pub fn transferred(&mut self, path: &str, error: &str, checked: bool) {
+        if !error.trim().is_empty() {
+            if self.items.len() >= MAX_ITEMS && !self.index.contains_key(path) {
+                if self.overflow.insert(path.to_string()) {
+                    self.more += 1;
                 }
-                // A later attempt copied it after all.
-                if let Some(&k) = self.index.get(object) {
-                    self.items[k].status = "gone".into();
+                return;
+            }
+            self.file_error(path, error.trim());
+        } else if !checked {
+            self.file_done(path);
+        }
+    }
+
+    fn file_error(&mut self, path: &str, msg: &str) {
+        if let Some(done) = &mut self.done {
+            done.remove(path);
+        }
+        let category = classify(msg);
+        match self.index.get(path) {
+            Some(&k) => {
+                let it = &mut self.items[k];
+                if it.status == "gone" || rank(category) <= rank(&it.category) {
+                    it.category = category.into();
+                    it.message = msg.into();
+                    it.status.clear();
                 }
             }
-            _ => {}
+            None if self.items.len() < MAX_ITEMS => {
+                self.index.insert(path.to_string(), self.items.len());
+                self.items.push(Issue { path: path.into(), category: category.into(), message: msg.into(), attempts: 1, ..Default::default() });
+            }
+            None => self.more += 1,
+        }
+    }
+
+    /// The file arrived: a later attempt copied it after all.
+    fn file_done(&mut self, path: &str) {
+        if let Some(done) = &mut self.done {
+            done.insert(path.to_string());
+        }
+        if let Some(&k) = self.index.get(path) {
+            self.items[k].status = "gone".into();
         }
     }
 
@@ -218,7 +247,12 @@ impl Collector {
 
     /// The run's set. When rclone finished well, earlier attempts' general errors no longer matter.
     pub fn into_set(self, base: IssueSet, run_ok: bool) -> IssueSet {
-        let items: Vec<Issue> = self.items.into_iter().filter(|i| i.status != "gone").collect();
+        let items: Vec<Issue> = self
+            .items
+            .into_iter()
+            .filter(|i| i.status != "gone")
+            .map(|i| Issue { category: sharepoint::category(base.sharepoint, &i.path, &i.category).into(), ..i })
+            .collect();
         IssueSet { general: if run_ok { vec![] } else { self.general }, more: self.more, items, ..base }
     }
 }
@@ -235,6 +269,7 @@ pub fn from_compare(base: IssueSet, c: &compare::Combined, log: &compare::Log) -
                 continue;
             }
             let message = log.reason(p).map(String::from).unwrap_or_else(|| default_message(category).into());
+            let category = sharepoint::category(base.sharepoint, p, category);
             items.push(Issue { path: p.clone(), category: category.into(), message, ..Default::default() });
         }
     }
@@ -258,6 +293,9 @@ pub struct FixOf {
     pub paths: Vec<String>,
     /// Verify by downloading both sides and comparing their bytes.
     pub download: bool,
+    /// Office files that SharePoint rewrites: a verification only checks that they
+    /// are in the destination, and a retry keeps them whatever their size or hash.
+    pub lenient: bool,
 }
 
 /// How a retry or verification run ended.
@@ -303,7 +341,15 @@ pub fn retry_results(fix: &FixOf, c: &Collector, end: &RunEnd) -> Vec<FixResult>
                 };
             }
             if done.is_some_and(|d| d.contains(p)) {
-                return FixResult::new(p, "fixed", "Se reintentó y llegó bien.");
+                return FixResult::new(
+                    p,
+                    "fixed",
+                    if fix.lenient {
+                        "Se reintentó y está en el destino. SharePoint lo modificó al recibirlo, así que no se comprobó el tamaño ni el hash."
+                    } else {
+                        "Se reintentó y llegó bien."
+                    },
+                );
             }
             if !end.ok {
                 return FixResult { failed_attempt: true, ..FixResult::new(p, "", format!("El reintento falló: {}", end.error)) };
@@ -334,13 +380,18 @@ pub fn verify_results(fix: &FixOf, c: Option<&compare::Combined>, log: &compare:
                 return FixResult::new(p, "", "Se detuvo la verificación.");
             }
             if same.contains(p.as_str()) {
-                return if fix.download {
+                return if fix.lenient {
+                    FixResult::new(p, "fixed", "Está en el destino. SharePoint cambia el tamaño y el hash de los archivos de Office al recibirlos, así que solo se comprobó que exista.")
+                } else if fix.download {
                     FixResult::new(p, "fixed", "Verificado byte a byte: es igual al origen.")
                 } else if log.size_only() {
                     FixResult::new(p, "", "Tiene el mismo tamaño, pero estas ubicaciones no comparten ningún hash: verifícalo byte a byte para asegurarte.")
                 } else {
                     FixResult::new(p, "fixed", "Verificado por hash: es igual al origen.")
                 };
+            }
+            if fix.lenient && problems.get(p.as_str()) == Some(&"missing") {
+                return FixResult::new(p, "", "No está en el destino: rclone descartó la copia porque SharePoint la modificó al recibirla. Reinténtalo: se copiará sin comprobar el tamaño ni el hash.");
             }
             if let Some(category) = problems.get(p.as_str()) {
                 let message = log.reason(p).map(String::from).unwrap_or_else(|| default_message(category).into());
@@ -365,7 +416,9 @@ pub fn fix_args(set: &IssueSet, fix: &FixOf, list: &Path) -> Vec<String> {
         let mut a = vec!["check".into(), set.src.clone(), set.dst.clone()];
         a.extend(files);
         a.extend(["--one-way", "--combined", "-"].map(String::from));
-        if fix.download {
+        if fix.lenient {
+            a.extend(sharepoint::lenient_flags(true).map(String::from));
+        } else if fix.download {
             a.push("--download".into());
         }
         a
@@ -373,6 +426,9 @@ pub fn fix_args(set: &IssueSet, fix: &FixOf, list: &Path) -> Vec<String> {
         let mut a = vec![retry_verb(set).into(), set.src.clone(), set.dst.clone()];
         a.extend(files);
         a.push("--ignore-times".into());
+        if fix.lenient {
+            a.extend(sharepoint::lenient_flags(false).map(String::from));
+        }
         a
     };
     let level = if fix.action == "verify" { "NOTICE" } else { "INFO" };
@@ -462,7 +518,7 @@ impl Issues {
             i.status = r.status.into();
             i.note = r.note.clone();
             if let Some((category, message)) = &r.problem {
-                i.category = category.clone();
+                i.category = sharepoint::category(s.sharepoint, &i.path, category).into();
                 i.message = message.clone();
             }
             if r.failed_attempt {
@@ -538,6 +594,31 @@ mod tests {
         assert_eq!(set.general, ["sub: Failed to update directory timestamp or metadata: chtimes /d/sub: no such file or directory"]);
     }
 
+    /// Entries of `core/transferred` for a move run in the rcd, read on two passes.
+    #[test]
+    fn reads_the_transfers_of_an_rcd_job() {
+        let mut c = Collector::default();
+        let first = [
+            ("a/noperm.txt", "couldn't copy from /s/a/noperm.txt to /d/a/noperm.txt.partial: permission denied", false),
+            ("ok.txt", "", false),
+            ("same.txt", "", true),
+            ("moved.txt", "", false),
+        ];
+        let second = [("moved.txt", "Couldn't delete: remove /s/moved.txt: permission denied", true), ("late.txt", "", false)];
+        for (p, e, checked) in first {
+            c.transferred(p, e, checked);
+        }
+        // The next pass sees the same entries again, and newer ones.
+        for (p, e, checked) in first.iter().chain(second.iter()) {
+            c.transferred(p, e, *checked);
+        }
+        let set = c.into_set(IssueSet::default(), false);
+        let got: Vec<(&str, &str)> = set.items.iter().map(|i| (i.path.as_str(), i.category.as_str())).collect();
+        assert_eq!(got, [("a/noperm.txt", "permission"), ("moved.txt", "delete")]);
+        assert!(set.items.iter().all(|i| i.attempts == 1));
+        assert!(set.general.is_empty());
+    }
+
     #[test]
     fn the_most_telling_error_wins() {
         let mut c = Collector::default();
@@ -554,7 +635,7 @@ mod tests {
     }
 
     fn fix(action: &str, paths: &[&str]) -> FixOf {
-        FixOf { parent: "u".into(), action: action.into(), paths: paths.iter().map(|p| p.to_string()).collect(), download: false }
+        FixOf { parent: "u".into(), action: action.into(), paths: paths.iter().map(|p| p.to_string()).collect(), download: false, lenient: false }
     }
 
     #[test]
@@ -612,6 +693,58 @@ mod tests {
         assert_eq!(fix_args(&set, &fix("retry", &["x"]), Path::new("/t/l.txt"))[0], "copy");
         let a = fix_args(&set, &FixOf { download: true, ..fix("verify", &["x"]) }, Path::new("/t/l.txt"));
         assert_eq!(&a[..9], ["check", "/a", "r:b", "--files-from-raw", "/t/l.txt", "--one-way", "--combined", "-", "--download"]);
+    }
+
+    /// Office files that SharePoint rewrote: their own category, checked by existence
+    /// and retried without size or hash checks.
+    #[test]
+    fn office_files_rewritten_by_sharepoint() {
+        let mut c = Collector::default();
+        collect(
+            &mut c,
+            &[
+                json!({"level":"error","msg":"corrupted on transfer: sizes differ src(a) 10 vs dst(b) 12","object":"Informe.docx","objectType":"*onedrive.Object"}),
+                json!({"level":"error","msg":"corrupted on transfer: sizes differ src(a) 10 vs dst(b) 12","object":"foto.jpg","objectType":"*onedrive.Object"}),
+            ],
+        );
+        let base = IssueSet { sharepoint: true, kind: "copy".into(), src: "a:".into(), dst: "b:".into(), ..Default::default() };
+        let set = c.into_set(base.clone(), false);
+        let got: Vec<(&str, &str)> = set.items.iter().map(|i| (i.path.as_str(), i.category.as_str())).collect();
+        assert_eq!(got, [("Informe.docx", "sharepoint"), ("foto.jpg", "integrity")]);
+
+        let lenient = |action: &str| FixOf { lenient: true, download: false, ..fix(action, &["Informe.docx"]) };
+        let a = fix_args(&base, &lenient("verify"), Path::new("/t/l.txt"));
+        assert!(a.contains(&"--size-only".into()) && a.contains(&"--ignore-size".into()) && !a.contains(&"--download".into()));
+        let a = fix_args(&base, &lenient("retry"), Path::new("/t/l.txt"));
+        assert!(a.contains(&"--ignore-size".into()) && a.contains(&"--ignore-checksum".into()));
+
+        let end = RunEnd { stopped: false, ok: true, error: String::new() };
+        let mut found = compare::Combined::default();
+        found.add_line("= Informe.docx");
+        let r = verify_results(&lenient("verify"), Some(&found), &compare::Log::default(), &end);
+        assert_eq!(r[0].status, "fixed");
+        // rclone discarded the copy: it stays a SharePoint file, to retry.
+        let mut gone = compare::Combined::default();
+        gone.add_line("+ Informe.docx");
+        let r = verify_results(&lenient("verify"), Some(&gone), &compare::Log::default(), &end);
+        assert_eq!((r[0].status, r[0].problem.is_none()), ("", true));
+
+        let mut done = Collector::tracking_done();
+        done.line(&json!({"level":"info","msg":"Copied (new)","object":"Informe.docx","objectType":"*onedrive.Object"}));
+        let r = retry_results(&lenient("retry"), &done, &end);
+        assert!(r[0].status == "fixed" && r[0].note.contains("SharePoint"));
+
+        // A plain retry that fails the same way keeps the file in the SharePoint group.
+        let dir = std::env::temp_dir().join(format!("vr-sp-{}", crate::rclone::random_hex(4)));
+        let issues = Issues::load(dir.join("issues.json"));
+        issues.record(IssueSet { uid: "u".into(), ..set }, true);
+        issues.mark("u", &["Informe.docx".into()], "fixing", "", false);
+        issues.finish_fix(
+            "u",
+            vec![FixResult { problem: Some(("integrity".into(), "sizes differ".into())), ..FixResult::new("Informe.docx", "", "otra vez") }],
+        );
+        assert_eq!(issues.get("u").unwrap().items[0].category, "sharepoint");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

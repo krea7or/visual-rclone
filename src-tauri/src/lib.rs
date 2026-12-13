@@ -8,6 +8,7 @@ mod mounts;
 mod rclone;
 mod scheduler;
 mod settings;
+mod sharepoint;
 mod state;
 mod tasklog;
 mod tasks;

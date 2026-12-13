@@ -94,6 +94,7 @@ export function emptyTask(): Task {
     schedule: null,
     lastRun: null,
     oneWay: false,
+    officeLenient: false,
     log: { dir: "", file: "", level: "INFO", progressEvery: 60 },
   };
 }
@@ -265,8 +266,14 @@ function ExistingEditor({ mode, value, onChange }: { mode: TaskMode; value: Exis
   );
 }
 
+/** The remote a location is on: "tenantA" for "tenantA:" (or "tenantA,opt=x:"); nothing for a local folder. */
+function remoteName(fs: string): string | null {
+  const m = /^([^:/\\,]+)(,[^:]*)?:/.exec(fs);
+  return m ? m[1] : null;
+}
+
 export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClose: () => void; onSaved: (t: Task) => void }) {
-  const { toast } = useApp();
+  const { toast, remotes } = useApp();
   // Tasks saved before this option existed have no value: they overwrite.
   const [task, setTask] = useState<Task>({ ...initial, onExisting: initial.onExisting || "overwrite", askWhen: initial.askWhen || "end" });
   const [filters, setFilters] = useState(initial.filters.join("\n"));
@@ -283,6 +290,7 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
   }, [initial.log.dir]);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const onSharePoint = [task.src.fs, task.dst.fs].some((fs) => remotes.some((r) => r.sharepoint && r.name === remoteName(fs)));
 
   const save = async () => {
     setError(null);
@@ -392,6 +400,20 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
             <span className="field-help block">Más fiable pero más lento; útil si las fechas no se conservan.</span>
           </span>
         </label>
+        {(onSharePoint || task.officeLenient) && (
+          <label className="check">
+            <input type="checkbox" checked={!!task.officeLenient} onChange={(e) => setTask({ ...task, officeLenient: e.target.checked })} />
+            <span>
+              Copiar los archivos de Office sin comprobar el tamaño ni el hash{onSharePoint && !task.officeLenient ? " (recomendado con SharePoint)" : ""}
+              <span className="field-help block">
+                SharePoint y OneDrive para empresas modifican los documentos de Office (.docx, .xlsx, .pptx…) al recibirlos, así que nunca coinciden con el original:
+                rclone descartaría la copia y los volvería a subir en cada ejecución. Con esta opción, la tarea copia primero todo lo demás con todas las comprobaciones y
+                después, en una segunda pasada, los archivos de Office comparando solo la fecha.
+                {task.onExisting === "ask" && (task.mode === "copy" || task.mode === "move") && " Con «Preguntarme», los archivos de Office que ya existen en el destino se conservan sin preguntar."}
+              </span>
+            </span>
+          </label>
+        )}
         </>
         )}
       </div>

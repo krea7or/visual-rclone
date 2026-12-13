@@ -4,8 +4,9 @@
 //! progress and final results. Tasks run as their own `rclone` process instead, so
 //! each one can write its own log; a thread per process reads its progress.
 //! A copy or move that asks before overwriting also runs a second process that
-//! looks for conflicts while it copies (see conflicts.rs). Every task process also
-//! keeps the files that failed, to retry or verify them later (see issues.rs).
+//! looks for conflicts while it copies (see conflicts.rs). Every copy or move keeps
+//! the files that failed, to retry or verify them later (see issues.rs): a process
+//! from its log, an rcd job from `core/transferred` while the monitor polls it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +22,9 @@ use crate::conflicts::{self, ConflictInfo, ConflictSet, Conflicts, Detector};
 use crate::issues::{self, Collector, FixOf, IssueInfo, IssueSet, Issues, RunEnd};
 use crate::rclone::{Daemon, app_log, cli_command, random_hex};
 use crate::settings::{Settings, read_json, write_json};
+use crate::sharepoint;
 use crate::tasklog::{LogTarget, LogWriter};
+use crate::tasks::{Loc, Task};
 
 const MAX_HISTORY: usize = 200;
 /// Compare results kept in memory (they can hold thousands of paths, so they are not persisted).
@@ -113,6 +116,32 @@ pub struct ProcessJob {
     pub cleanup: Option<PathBuf>,
     /// Retries or verifies files with errors of another run, where its result goes.
     pub fix: Option<FixOf>,
+    /// The task copies its Office files in a second pass, without checking their
+    /// size or hash, once this run ends (see `Task::office_pass`).
+    pub office: Option<Task>,
+}
+
+/// The progress of a second pass, added to what the first one did.
+fn add_stats(before: &Value, now: &Value) -> Value {
+    let mut out = now.clone();
+    let (Some(b), Some(o)) = (before.as_object(), out.as_object_mut()) else { return out };
+    for (k, bv) in b {
+        // What is happening now, not totals.
+        if matches!(k.as_str(), "speed" | "eta" | "transferring" | "checking") {
+            continue;
+        }
+        let sum = match (bv, o.get(k)) {
+            (Value::Number(x), Some(Value::Number(y))) => match (x.as_u64(), y.as_u64()) {
+                (Some(x), Some(y)) => json!(x + y),
+                _ => json!(x.as_f64().unwrap_or(0.0) + y.as_f64().unwrap_or(0.0)),
+            },
+            (Value::Bool(x), Some(Value::Bool(y))) => json!(*x || *y),
+            (_, Some(Value::String(y))) if !y.is_empty() => continue,
+            (bv, _) => bv.clone(),
+        };
+        o.insert(k.clone(), sum);
+    }
+    out
 }
 
 /// The dry run that finds conflicts, and when to tell the user about them.
@@ -127,6 +156,73 @@ enum Detection {
     Done,
     Failed(String),
     Stopped,
+}
+
+/// A copy or move of the explorer in the rcd, whose files with errors are kept.
+struct RcWatch {
+    base: IssueSet,
+    /// Taken off the names rclone reports: a single file is named from its remote's root.
+    prefix: String,
+    collector: Collector,
+}
+
+impl RcWatch {
+    /// What to watch for an rc job, if it copies or moves. The set's folders are the
+    /// ones a retry copies between: the item's own for a folder, its parent's for a file.
+    fn of(method: &str, params: &Value, base: IssueSet) -> Option<Self> {
+        let p = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let full = |fs: String, path: &str| Loc { fs, path: path.into() }.full();
+        let parent = |path: &str| path.trim_matches('/').rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+        let (src, dst, key_src, key_dst, prefix) = match method {
+            "sync/copy" | "sync/move" => (p("srcFs"), p("dstFs"), p("srcFs"), p("dstFs"), String::new()),
+            "operations/copyfile" | "operations/movefile" => {
+                let (src_dir, dst_dir) = (parent(&p("srcRemote")), parent(&p("dstRemote")));
+                (
+                    full(p("srcFs"), &src_dir),
+                    full(p("dstFs"), &dst_dir),
+                    full(p("srcFs"), &p("srcRemote")),
+                    full(p("dstFs"), &p("dstRemote")),
+                    if src_dir.is_empty() { String::new() } else { format!("{src_dir}/") },
+                )
+            }
+            _ => return None,
+        };
+        if src.is_empty() || dst.is_empty() || !matches!(base.kind.as_str(), "copy" | "move") {
+            return None;
+        }
+        let key = format!("{}|{key_src}|{key_dst}", base.kind);
+        Some(Self { base: IssueSet { key, src, dst, ..base }, prefix, collector: Collector::default() })
+    }
+
+    /// Reads a `core/transferred` answer.
+    fn feed(&mut self, transferred: &Value) {
+        let Some(list) = transferred.get("transferred").and_then(Value::as_array) else { return };
+        for t in list {
+            let s = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or("");
+            let name = s("name");
+            let path = name.strip_prefix(self.prefix.as_str()).unwrap_or(name);
+            if !path.is_empty() {
+                self.collector.transferred(path, s("error"), t.get("checked").and_then(Value::as_bool).unwrap_or(false));
+            }
+        }
+    }
+
+    /// The set of a finished job. `errors` is what rclone counted, to tell about files
+    /// it no longer lists (it keeps only the latest transfers).
+    fn finish(self, success: bool, error: &str, errors: usize) -> (IssueSet, bool) {
+        // job/stop cancels the transfers under way: those did not fail.
+        let stopped = error.contains("context canceled");
+        let mut set = self.collector.into_set(self.base, success);
+        if stopped {
+            set.items.retain(|i| !i.message.contains("context canceled"));
+        } else if !success && !error.is_empty() && !set.items.iter().any(|i| i.message == error) {
+            set.general.push(error.to_string());
+        }
+        if !stopped {
+            set.more += errors.saturating_sub(set.items.len() + set.more + set.general.len());
+        }
+        (set, stopped)
+    }
 }
 
 /// Key of a run's conflict search in `procs`.
@@ -145,6 +241,8 @@ pub struct Jobs {
     results: Arc<Mutex<VecDeque<(String, Value)>>>,
     pub conflicts: Arc<Conflicts>,
     pub issues: Arc<Issues>,
+    /// Running rcd jobs whose files with errors are kept, by job uid.
+    watches: Mutex<HashMap<String, RcWatch>>,
 }
 
 pub fn now_ms() -> u64 {
@@ -179,6 +277,7 @@ impl Jobs {
             procs: Arc::new(Mutex::new(HashMap::new())),
             ended: Arc::new(Mutex::new(Vec::new())),
             results: Arc::new(Mutex::new(VecDeque::new())),
+            watches: Mutex::new(HashMap::new()),
         }
     }
 
@@ -220,6 +319,17 @@ impl Jobs {
             ..Default::default()
         };
         app_log(&daemon.logs, "APP", format!("Trabajo iniciado: {} (job/{jobid})", rec.label));
+        let base = IssueSet {
+            uid: rec.uid.clone(),
+            label: rec.label.clone(),
+            kind: rec.kind.clone(),
+            origin: rec.origin.clone(),
+            ..Default::default()
+        };
+        if let Some(mut w) = RcWatch::of(&req.method, &req.params, base).filter(|_| !dry_run) {
+            w.base.sharepoint = sharepoint::involved(&sharepoint::remotes(daemon, "", &Settings::default()), &w.base.src, &w.base.dst);
+            self.watches.lock().unwrap().insert(rec.uid.clone(), w);
+        }
         let mut list = self.list.lock().unwrap();
         list.insert(0, rec.clone());
         list.truncate(MAX_HISTORY);
@@ -229,6 +339,10 @@ impl Jobs {
     /// Starts a task as its own rclone process. Progress comes from the JSON stats
     /// lines on stderr; everything else goes to the task's log file.
     pub fn start_process(&self, daemon: &Daemon, binary: &str, settings: &Settings, req: ProcessJob) -> Result<JobRecord, String> {
+        let on_sharepoint = match (&req.src, &req.dst) {
+            (Some(src), Some(dst)) => sharepoint::involved(&sharepoint::remotes(daemon, binary, settings), src, dst),
+            _ => false,
+        };
         let mut log = LogWriter::open(req.log.as_ref(), &format!("{} ({})", req.label, req.kind))?;
         let mut cmd = cli_command(binary, settings, &req.args);
         let compare_one_way = req.compare;
@@ -298,6 +412,10 @@ impl Jobs {
         let issue_sets = self.issues.clone();
         let cleanup = req.cleanup.clone();
         let fix = req.fix.clone();
+        let mut office = req.office.clone();
+        let (binary, settings) = (binary.to_string(), settings.clone());
+        // Office files that SharePoint rewrote are listed apart, except when verifying some files.
+        let compare_sharepoint = on_sharepoint && fix.is_none();
         // Where this run's files with errors go, and which earlier runs it replaces.
         let base = IssueSet {
             uid: rec.uid.clone(),
@@ -311,6 +429,7 @@ impl Jobs {
             src: rec.src.clone().unwrap_or_default(),
             dst: rec.dst.clone().unwrap_or_default(),
             log_path: rec.log_path.clone(),
+            sharepoint: on_sharepoint,
             ..Default::default()
         };
         // A run that applies conflict decisions only touches a few files: it replaces nothing.
@@ -350,7 +469,7 @@ impl Jobs {
             // A comparison lists every file on stdout; read it alongside stderr so neither pipe fills up.
             let combined_reader = stdout.map(|out| {
                 std::thread::spawn(move || {
-                    let mut c = compare::Combined::default();
+                    let mut c = compare::Combined::new(compare_sharepoint);
                     for line in BufReader::new(out).lines().map_while(Result::ok) {
                         c.add_line(&line);
                     }
@@ -362,7 +481,13 @@ impl Jobs {
             let mut summary: Option<String> = None;
             let mut last_error: Option<String> = None;
             let mut last_plain: Option<String> = None;
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            // How the run ended: None if it was stopped.
+            let mut status: Option<std::io::Result<std::process::ExitStatus>> = None;
+            // The first pass, when the Office files go in a second one.
+            let mut first: Option<(std::process::ExitStatus, Option<Value>)> = None;
+            let mut stderr = Some(stderr);
+            while let Some(err) = stderr.take() {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
                 let v = serde_json::from_str::<Value>(&line).ok();
                 log.line(&line, v.as_ref());
                 if compare_one_way.is_some() {
@@ -376,7 +501,10 @@ impl Jobs {
                 };
                 if let Some(stats) = v.get("stats") {
                     if let Some(rec) = list.lock().unwrap().iter_mut().find(|j| j.uid == uid) {
-                        rec.stats = Some(stats.clone());
+                        rec.stats = Some(match first.as_ref().and_then(|f| f.1.as_ref()) {
+                            Some(before) => add_stats(before, stats),
+                            None => stats.clone(),
+                        });
                     }
                     continue;
                 }
@@ -392,9 +520,47 @@ impl Jobs {
                     last_error = Some(if object.is_empty() { msg } else { format!("{object}: {msg}") });
                 }
             }
+            let Some(task) = office.take() else {
+                // Stopped from the app: `stop` already took the child out of the map.
+                let last = procs.lock().unwrap().remove(&uid).map(|mut c| c.wait());
+                status = match (&first, last) {
+                    // A first pass that failed says more than a second one that went well.
+                    (Some((st, ..)), Some(Ok(_))) if !st.success() => Some(Ok(*st)),
+                    (_, last) => last,
+                };
+                break;
+            };
+            // The first pass's progress is complete: the second one adds to it.
+            let before = list.lock().unwrap().iter().find(|j| j.uid == uid).and_then(|j| j.stats.clone());
+            // The Office files next, under the same lock as `stop`, so that a stop
+            // between the two passes is not missed.
+            let mut running = procs.lock().unwrap();
+            let Some(st) = running.get_mut(&uid).map(Child::wait) else { break };
+            let st = match st {
+                Ok(st) => st,
+                Err(e) => {
+                    running.remove(&uid);
+                    status = Some(Err(e));
+                    break;
+                }
+            };
+            let mut cmd = cli_command(&binary, &settings, &task.office_run_args());
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+            match cmd.spawn() {
+                Ok(mut second) => {
+                    log.note("Segunda pasada: los archivos de Office, sin comprobar el tamaño ni el hash (SharePoint los modifica al recibirlos).");
+                    stderr = second.stderr.take();
+                    running.insert(uid.clone(), second);
+                    first = Some((st, before));
+                }
+                Err(e) => {
+                    running.remove(&uid);
+                    summary = Some(format!("No se pudieron copiar los archivos de Office: {e}"));
+                    status = Some(Err(std::io::Error::other(summary.clone().unwrap_or_default())));
+                }
+            }
+            }
             let combined = combined_reader.and_then(|h| h.join().ok());
-            // Stopped from the app: `stop` already took the child out of the map.
-            let mut status = procs.lock().unwrap().remove(&uid).map(|mut c| c.wait());
             // The run ends when the conflict search does too.
             match detection.and_then(|h| h.join().ok()) {
                 Some(Detection::Stopped) => status = None,
@@ -422,7 +588,9 @@ impl Jobs {
                 (Some(Ok(st)), ..) => (false, summary.or(last_error).or(last_plain).unwrap_or_else(|| format!("rclone terminó con {st}"))),
                 (Some(Err(e)), ..) => (false, e.to_string()),
             };
+            let rewritten = combined.as_ref().map_or(0, compare::Combined::rewritten_count);
             let mut outcome = match (&result, success) {
+                (Some(_), true) if rewritten > 0 => format!("Todo coincide ({rewritten} archivos de Office modificados por SharePoint)"),
                 (Some(_), true) => "Todo coincide".to_string(),
                 (Some(_), false) => format!("Diferencias: {error}"),
                 (None, true) => "Terminado correctamente".to_string(),
@@ -525,6 +693,7 @@ impl Jobs {
                 parent_uid: Some(uid.to_string()),
                 cleanup: Some(list.clone()),
                 fix: None,
+                office: None,
             };
             match self.start_process(daemon, binary, settings, req) {
                 Ok(rec) => {
@@ -562,13 +731,16 @@ impl Jobs {
             return Err(format!("Acción desconocida: {action}"));
         }
         let wanted: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
-        let paths: Vec<String> = set
+        let chosen: Vec<&issues::Issue> = set
             .items
             .iter()
             .filter(|i| i.status.is_empty() && wanted.contains(i.path.as_str()))
             .filter(|i| action == "ignore" || issues::fixable(&i.category))
-            .map(|i| i.path.clone())
             .collect();
+        let paths: Vec<String> = chosen.iter().map(|i| i.path.clone()).collect();
+        // Office files SharePoint rewrote are checked by existence and copied without
+        // size or hash checks; the app sends them apart from the rest.
+        let lenient = set.sharepoint && chosen.iter().all(|i| i.category == sharepoint::CATEGORY);
         if paths.is_empty() {
             return Err("Ninguno de esos archivos está pendiente.".into());
         }
@@ -585,7 +757,7 @@ impl Jobs {
         std::fs::create_dir_all(tmp_dir).map_err(|e| format!("No se pudo crear {}: {e}", tmp_dir.display()))?;
         let list = tmp_dir.join(format!("{uid}-{action}-{}.txt", random_hex(4)));
         std::fs::write(&list, format!("{}\n", paths.join("\n"))).map_err(|e| format!("No se pudo escribir {}: {e}", list.display()))?;
-        let fix = FixOf { parent: uid.to_string(), action: action.to_string(), paths: paths.clone(), download };
+        let fix = FixOf { parent: uid.to_string(), action: action.to_string(), paths: paths.clone(), download: download && !lenient, lenient };
         let files = if paths.len() == 1 { "1 archivo".to_string() } else { format!("{} archivos", paths.len()) };
         let (word, kind, note) = if action == "verify" {
             ("verificar", "check".to_string(), "Verificando…")
@@ -607,6 +779,7 @@ impl Jobs {
             parent_uid: Some(uid.to_string()),
             cleanup: Some(list.clone()),
             fix: Some(fix),
+            office: None,
         };
         self.issues.mark(uid, &paths, "fixing", note, false);
         match self.start_process(daemon, binary, settings, req) {
@@ -706,6 +879,7 @@ impl Jobs {
         let mut list = self.list.lock().unwrap();
         let mut changed = false;
         for j in list.iter_mut().filter(|j| !j.finished && !j.process) {
+            self.watches.lock().unwrap().remove(&j.uid);
             j.finished = true;
             j.success = false;
             j.error = reason.into();
@@ -730,10 +904,16 @@ impl Jobs {
             .collect();
         let running = if daemon.is_running() { running } else { vec![] };
         for (uid, jobid) in running {
+            let group = json!({ "group": format!("job/{jobid}") });
             let status = daemon.call_timeout("job/status", json!({ "jobid": jobid }), Duration::from_secs(5));
-            let stats = daemon
-                .call_timeout("core/stats", json!({ "group": format!("job/{jobid}") }), Duration::from_secs(5))
-                .ok();
+            let stats = daemon.call_timeout("core/stats", group.clone(), Duration::from_secs(5)).ok();
+            // Read after the status, so that a finished job's list is complete.
+            let watched = self.watches.lock().unwrap().contains_key(&uid);
+            if let Some(t) = watched.then(|| daemon.call_timeout("core/transferred", group, Duration::from_secs(5)).ok()).flatten()
+                && let Some(w) = self.watches.lock().unwrap().get_mut(&uid)
+            {
+                w.feed(&t);
+            }
             let mut list = self.list.lock().unwrap();
             let Some(rec) = list.iter_mut().find(|j| j.uid == uid) else { continue };
             if stats.is_some() {
@@ -757,6 +937,16 @@ impl Jobs {
                 }
                 Err(_) => {}
             }
+        }
+        for j in just_finished.iter_mut().filter(|j| !j.process) {
+            let Some(w) = self.watches.lock().unwrap().remove(&j.uid) else { continue };
+            let errors = j.stats.as_ref().and_then(|s| s.get("errors")).and_then(Value::as_u64).unwrap_or(0) as usize;
+            let (set, stopped) = w.finish(j.success, &j.error, errors);
+            let failed = set.items.len() + set.more;
+            if failed > 0 {
+                app_log(&daemon.logs, "ERROR", format!("{}: {failed} archivos con error", j.label));
+            }
+            self.issues.record(set, !stopped);
         }
         if !just_finished.is_empty() {
             just_finished = just_finished.into_iter().map(|j| self.with_conflicts(j)).collect();
@@ -891,6 +1081,159 @@ mod tests {
 
     /// Files that fail are kept with their run; once the cause is fixed they can be
     /// verified and retried, each as a run of its own that reports back.
+    /// The explorer's copies run in the rcd: their files with errors come from
+    /// `core/transferred`, and a retry copies them to the same place.
+    #[cfg(unix)]
+    #[test]
+    fn explorer_copies_keep_their_failed_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(binary) = bundled_rclone() else {
+            eprintln!("sin rclone en src-tauri/binaries: prueba omitida");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("vr-rcissues-{}", random_hex(4)));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        write(&src.join("Fotos/ok.txt"), "bien");
+        write(&src.join("Fotos/sub/b.txt"), "sin permiso b");
+        write(&src.join("Docs/c.txt"), "sin permiso c");
+        let lock = |p: &Path, mode: u32| fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        lock(&src.join("Fotos/sub/b.txt"), 0o000);
+        lock(&src.join("Docs/c.txt"), 0o000);
+        write(&root.join("rclone.conf"), "");
+
+        let logs: Logs = Arc::new(Mutex::new(LogBuffer::default()));
+        let daemon = Daemon::new(logs, root.join("rcd.pid"));
+        let settings = Settings {
+            rclone_path: binary.clone(),
+            config_path: root.join("rclone.conf").display().to_string(),
+            ..Default::default()
+        };
+        daemon.start(&settings).unwrap();
+        let jobs = Jobs::load(root.join("jobs.json"));
+        let (s, d) = (src.display().to_string(), dst.display().to_string());
+        let start = |label: &str, method: &str, params: Value| {
+            jobs.start(&daemon, StartJob {
+                label: label.into(),
+                kind: "copy".into(),
+                method: method.into(),
+                params,
+                origin: Some("explorer".into()),
+                task_id: None,
+                src: None,
+                dst: None,
+            })
+            .unwrap()
+            .uid
+        };
+        let folder = start("Copiar Fotos", "sync/copy", json!({ "srcFs": format!("{s}/Fotos"), "dstFs": format!("{d}/Fotos") }));
+        let file = start(
+            "Copiar c.txt",
+            "operations/copyfile",
+            json!({ "srcFs": s, "srcRemote": "Docs/c.txt", "dstFs": d, "dstRemote": "otra/c.txt" }),
+        );
+        let finished = |uid: &str| {
+            for _ in 0..100 {
+                jobs.poll(&daemon);
+                let j = jobs.get(uid).unwrap();
+                if j.finished {
+                    return j;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("el trabajo no terminó");
+        };
+        let rec = finished(&folder);
+        assert!(!rec.success);
+        assert_eq!(rec.issues.as_ref().map(|i| (i.total, i.pending)), Some((1, 1)));
+        let set = jobs.issues_of(&folder).unwrap();
+        assert_eq!((set.src.as_str(), set.dst.as_str()), (format!("{s}/Fotos").as_str(), format!("{d}/Fotos").as_str()));
+        assert_eq!(issue(&set, "sub/b.txt").attempts, 1);
+        assert!(set.general.is_empty(), "{:?}", set.general);
+
+        let rec = finished(&file);
+        assert_eq!(rec.issues.as_ref().map(|i| i.pending), Some(1));
+        let set = jobs.issues_of(&file).unwrap();
+        assert_eq!((set.src.as_str(), set.dst.as_str()), (format!("{s}/Docs").as_str(), format!("{d}/otra").as_str()));
+        assert_eq!(set.items[0].path, "c.txt");
+
+        lock(&src.join("Fotos/sub/b.txt"), 0o644);
+        lock(&src.join("Docs/c.txt"), 0o644);
+        for (uid, path) in [(&folder, "sub/b.txt"), (&file, "c.txt")] {
+            let run = jobs
+                .fix(&daemon, &binary, &settings, &root.join("tmp"), uid, "retry", vec![path.into()], false)
+                .unwrap()
+                .unwrap();
+            assert!(wait(&jobs, &run.uid).success);
+            let set = jobs.issues_of(uid).unwrap();
+            assert_eq!(issue(&set, path).status, "fixed", "{:?}", set.items);
+        }
+        assert_eq!(fs::read_to_string(dst.join("Fotos/sub/b.txt")).unwrap(), "sin permiso b");
+        assert_eq!(fs::read_to_string(dst.join("otra/c.txt")).unwrap(), "sin permiso c");
+        daemon.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A task with `office_lenient` copies its Office files in a second pass: the
+    /// user's filters still apply, sync still deletes Office files, the progress adds
+    /// up, and the second pass touches nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn office_files_go_in_a_second_pass() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(binary) = bundled_rclone() else {
+            eprintln!("sin rclone en src-tauri/binaries: prueba omitida");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("vr-office-{}", random_hex(4)));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        write(&src.join("a.txt"), "texto");
+        write(&src.join("Informe.DOCX"), "documento");
+        write(&src.join("sub/b.xlsx"), "hoja");
+        write(&src.join("skip/c.docx"), "excluido");
+        write(&src.join("noperm.bin"), "sin permiso");
+        fs::set_permissions(src.join("noperm.bin"), fs::Permissions::from_mode(0o000)).unwrap();
+        write(&dst.join("viejo.txt"), "borrar");
+        write(&dst.join("viejo.docx"), "borrar");
+        write(&dst.join("skip/queda.docx"), "excluido, se queda");
+
+        let logs: Logs = Arc::new(Mutex::new(LogBuffer::default()));
+        let daemon = Daemon::new(logs, root.join("rcd.pid"));
+        let jobs = Jobs::load(root.join("jobs.json"));
+        let settings = Settings { extra_flags: "--retries 1".into(), ..Default::default() };
+        let task = Task {
+            name: "oficina".into(),
+            mode: "sync".into(),
+            src: Loc { fs: src.display().to_string(), path: String::new() },
+            dst: Loc { fs: dst.display().to_string(), path: String::new() },
+            filters: vec!["- skip/**".into(), "+ **".into()],
+            office_lenient: true,
+            ..Default::default()
+        };
+        task.validate().unwrap();
+        let rec = jobs.start_process(&daemon, &binary, &settings, task.process_job("task", &root.join("logs"))).unwrap();
+        let rec = wait(&jobs, &rec.uid);
+        assert!(!rec.success);
+
+        let exists = |p: &str| dst.join(p).exists();
+        assert!(exists("a.txt") && exists("Informe.DOCX") && exists("sub/b.xlsx") && exists("skip/queda.docx"));
+        assert!(!exists("skip/c.docx") && !exists("viejo.docx") && !exists("noperm.bin"));
+        let stats = rec.stats.as_ref().unwrap();
+        assert_eq!((stats["transfers"].as_u64(), stats["deletes"].as_u64()), (Some(3), Some(1)), "{stats}");
+
+        let set = jobs.issues_of(&rec.uid).unwrap();
+        assert_eq!(set.items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["noperm.bin"]);
+        let log = fs::read_to_string(rec.log_path.as_ref().unwrap()).unwrap();
+        assert!(log.contains("Segunda pasada"), "{log}");
+        // The second pass touched only Office files: not the failed file, nor the
+        // destination's other files, which the first pass did not delete because of the error.
+        let second: Vec<&str> = log.split("Segunda pasada").nth(1).unwrap().lines().filter(|l| l.contains(" : ")).collect();
+        assert!(second.iter().all(|l| l.contains(".DOCX") || l.contains(".xlsx") || l.contains(".docx") || l.contains("Can't figure out") || l.contains("directory modification time")), "{second:?}");
+        assert!(exists("viejo.txt"));
+
+        fs::set_permissions(src.join("noperm.bin"), fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn failed_files_can_be_verified_and_retried() {

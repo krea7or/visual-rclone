@@ -224,6 +224,7 @@ fn remotes(state: &AppState) -> Result<Value, String> {
                         "name": name,
                         "type": conf.get("type").and_then(Value::as_str).unwrap_or(""),
                         "provider": conf.get("provider").and_then(Value::as_str),
+                        "sharepoint": crate::sharepoint::is_sharepoint(conf),
                     })
                 })
                 .collect()

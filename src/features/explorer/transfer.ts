@@ -7,7 +7,7 @@ export interface TransferOutcome {
   failed: { name: string; error: string }[];
   /** Files that already existed in the destination and wait for a decision. */
   conflicts: number;
-  /** Files that failed inside folders, to retry or verify from Transferencias. */
+  /** Files that failed, to retry or verify from Transferencias. */
   issues: number;
 }
 

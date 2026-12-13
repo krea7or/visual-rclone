@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use crate::conflicts;
 use crate::jobs::{Detect, JobRecord, ProcessJob, now_ms};
 use crate::scheduler::{self, Schedule};
+use crate::sharepoint;
 use crate::rclone::{cli_command, random_hex};
 use crate::settings::{Settings, read_json, write_json};
 use crate::tasklog::{LEVELS, LogTarget, run_level};
@@ -112,6 +113,10 @@ pub struct Task {
     pub ask_when: String,
     /// Compare only: just check that everything in the source is in the destination.
     pub one_way: bool,
+    /// Copy, sync and move: copy Office files without checking their size or hash,
+    /// for SharePoint, which rewrites them on arrival (see sharepoint.rs). The task
+    /// then runs in two passes: the rest with every check, then the Office files.
+    pub office_lenient: bool,
     pub log: TaskLog,
     pub schedule: Option<Schedule>,
     pub last_run: Option<LastRun>,
@@ -180,6 +185,65 @@ impl Task {
         self.filters.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect()
     }
 
+    /// Whether the Office files go in a second pass of their own.
+    pub fn office_pass(&self) -> bool {
+        self.office_lenient && self.mode != "check"
+    }
+
+    /// The first pass leaves the Office files out; otherwise these are the user's rules.
+    fn first_pass_rules(&self) -> Vec<String> {
+        let mut rules = vec![];
+        if self.office_pass() {
+            rules.push(format!("- {}", sharepoint::office_pattern()));
+        }
+        rules.extend(self.rules());
+        rules
+    }
+
+    /// The filter rules of the second pass: every other file out first, so that it
+    /// touches nothing the first pass did (not even what the user's rules include),
+    /// then the user's rules for the Office files.
+    fn office_rules(&self) -> Vec<String> {
+        let mut rules = vec![format!("- {}", sharepoint::not_office_pattern())];
+        rules.extend(self.rules());
+        rules
+    }
+
+    /// The second pass, without logging flags: the Office files, compared by date only
+    /// and kept whatever their size or hash afterwards.
+    fn office_cli_args(&self) -> Vec<String> {
+        let mut a = vec![self.mode.clone(), self.src.full(), self.dst.full()];
+        for r in self.office_rules() {
+            a.extend(["--filter".to_string(), r]);
+        }
+        // No `--checksum`: SharePoint changes the hash, so it would copy them every time.
+        self.policy_args(&mut a);
+        if self.mode == "move" {
+            a.push("--delete-empty-src-dirs".into());
+        }
+        a.extend(sharepoint::lenient_flags(false).map(String::from));
+        a
+    }
+
+    /// The second pass of a real run.
+    pub fn office_run_args(&self) -> Vec<String> {
+        let mut a = self.office_cli_args();
+        a.extend(self.log_args());
+        a
+    }
+
+    fn policy_args(&self, a: &mut Vec<String>) {
+        match self.existing_policy() {
+            "skip" | "ask" => a.push("--ignore-existing".into()),
+            "newer" => a.push("--update".into()),
+            _ => {}
+        }
+    }
+
+    fn log_args(&self) -> [String; 7] {
+        ["--use-json-log", "--log-level", run_level(&self.log.level), "--stats", "1s", "--stats-log-level", "NOTICE"].map(String::from)
+    }
+
     /// Default log file name: source folder + task type, e.g. "Fotos-sincronizar.log".
     pub fn default_log_name(&self) -> String {
         let path = self.src.path.trim_matches('/');
@@ -213,7 +277,7 @@ impl Task {
         if self.mode == "check" {
             a.extend(["--combined", "-"].map(String::from));
         }
-        a.extend(["--use-json-log", "--log-level", run_level(&self.log.level), "--stats", "1s", "--stats-log-level", "NOTICE"].map(String::from));
+        a.extend(self.log_args());
         a
     }
 
@@ -233,6 +297,7 @@ impl Task {
             parent_uid: None,
             cleanup: None,
             fix: None,
+            office: self.office_pass().then(|| self.clone()),
         }
     }
 
@@ -259,9 +324,11 @@ impl Task {
     }
 
     /// With "ask", the dry run that finds conflicts while the task copies the rest.
+    /// Office files of a second pass are left out: SharePoint changes every one of them,
+    /// so they would always look different. The ones that exist are kept.
     pub fn detect(&self) -> Option<Detect> {
         (self.existing_policy() == "ask").then(|| Detect {
-            args: conflicts::detect_args(&self.src.full(), &self.dst.full(), &self.rules(), self.checksum),
+            args: conflicts::detect_args(&self.src.full(), &self.dst.full(), &self.first_pass_rules(), self.checksum),
             ask_when: if self.ask_when == "live" { "live".into() } else { "end".into() },
         })
     }
@@ -269,7 +336,7 @@ impl Task {
     /// The rclone command for this task, without logging flags.
     pub fn cli_args(&self) -> Vec<String> {
         let mut a = vec![self.mode.clone(), self.src.full(), self.dst.full()];
-        for r in self.rules() {
+        for r in self.first_pass_rules() {
             a.push("--filter".into());
             a.push(r);
         }
@@ -282,11 +349,7 @@ impl Task {
         if self.checksum {
             a.push("--checksum".into());
         }
-        match self.existing_policy() {
-            "skip" | "ask" => a.push("--ignore-existing".into()),
-            "newer" => a.push("--update".into()),
-            _ => {}
-        }
+        self.policy_args(&mut a);
         if self.create_empty_dirs {
             a.push("--create-empty-src-dirs".into());
         }
@@ -386,72 +449,81 @@ impl Tasks {
         if task.mode == "check" {
             return Err("Una comparación no cambia nada, así que no necesita vista previa.".into());
         }
-        let mut args = task.cli_args();
-        args.extend(["--dry-run", "--use-json-log", "--log-level", "NOTICE", "--stats", "0"].map(String::from));
-        let mut cmd = cli_command(binary, settings, &args);
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().map_err(|e| format!("No se pudo ejecutar rclone: {e}"))?;
-        let stderr = child.stderr.take().ok_or("Sin salida de rclone")?;
-        self.previews.lock().unwrap().insert(token.to_string(), child);
-
+        // With a second pass for the Office files, both dry runs: a file can show up in both.
+        let mut passes = vec![task.cli_args()];
+        if task.office_pass() {
+            passes.push(task.office_cli_args());
+        }
         let mut copy = vec![];
         let mut delete = vec![];
         let mut moved = vec![];
         let mut errors: Vec<String> = vec![];
         let (mut copy_bytes, mut delete_bytes, mut move_bytes) = (0i64, 0i64, 0i64);
         let (mut copy_n, mut delete_n, mut move_n) = (0usize, 0usize, 0usize);
-        let mut other_lines: Vec<String> = vec![];
+        let mut seen: std::collections::HashSet<(&'static str, String)> = std::collections::HashSet::new();
 
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                if !line.trim().is_empty() {
-                    other_lines.push(line);
-                }
-                continue;
-            };
-            let level = v.get("level").and_then(Value::as_str).unwrap_or("");
-            let object = v.get("object").and_then(Value::as_str).unwrap_or("").to_string();
-            let size = v.get("size").and_then(Value::as_i64);
-            let item = json!({ "path": object, "size": size });
-            match v.get("skipped").and_then(Value::as_str) {
-                Some("copy") | Some("server-side copy") => {
-                    copy_n += 1;
-                    copy_bytes += size.unwrap_or(0);
-                    if copy.len() < PREVIEW_LIMIT {
-                        copy.push(item);
+        for mut args in passes {
+            args.extend(["--dry-run", "--use-json-log", "--log-level", "NOTICE", "--stats", "0"].map(String::from));
+            let mut cmd = cli_command(binary, settings, &args);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+
+            let mut child = cmd.spawn().map_err(|e| format!("No se pudo ejecutar rclone: {e}"))?;
+            let stderr = child.stderr.take().ok_or("Sin salida de rclone")?;
+            self.previews.lock().unwrap().insert(token.to_string(), child);
+            let (before_copy, before_delete, before_move) = (copy_n, delete_n, move_n);
+            let mut other_lines: Vec<String> = vec![];
+
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    if !line.trim().is_empty() {
+                        other_lines.push(line);
                     }
-                }
-                Some("move") | Some("server-side move") => {
-                    move_n += 1;
-                    move_bytes += size.unwrap_or(0);
-                    if moved.len() < PREVIEW_LIMIT {
-                        moved.push(item);
+                    continue;
+                };
+                let level = v.get("level").and_then(Value::as_str).unwrap_or("");
+                let object = v.get("object").and_then(Value::as_str).unwrap_or("").to_string();
+                let size = v.get("size").and_then(Value::as_i64);
+                let item = json!({ "path": object, "size": size });
+                let kind = match v.get("skipped").and_then(Value::as_str) {
+                    Some("copy") | Some("server-side copy") => "copy",
+                    Some("move") | Some("server-side move") => "move",
+                    Some("delete") | Some("remove directory") => "delete",
+                    Some(_) => continue,
+                    None if level == "error" || level == "critical" => {
+                        let msg = v.get("msg").and_then(Value::as_str).unwrap_or("");
+                        let e = if object.is_empty() { msg.to_string() } else { format!("{object}: {msg}") };
+                        if !errors.contains(&e) {
+                            errors.push(e);
+                        }
+                        continue;
                     }
+                    None => continue,
+                };
+                if !seen.insert((kind, object)) {
+                    continue;
                 }
-                Some("delete") | Some("remove directory") => {
-                    delete_n += 1;
-                    delete_bytes += size.unwrap_or(0);
-                    if delete.len() < PREVIEW_LIMIT {
-                        delete.push(item);
-                    }
+                let (n, bytes, list) = match kind {
+                    "copy" => (&mut copy_n, &mut copy_bytes, &mut copy),
+                    "move" => (&mut move_n, &mut move_bytes, &mut moved),
+                    _ => (&mut delete_n, &mut delete_bytes, &mut delete),
+                };
+                *n += 1;
+                *bytes += size.unwrap_or(0);
+                if list.len() < PREVIEW_LIMIT {
+                    list.push(item);
                 }
-                Some(_) => {}
-                None if level == "error" || level == "critical" => {
-                    let msg = v.get("msg").and_then(Value::as_str).unwrap_or("");
-                    errors.push(if object.is_empty() { msg.to_string() } else { format!("{object}: {msg}") });
-                }
-                None => {}
             }
-        }
 
-        let child = self.previews.lock().unwrap().remove(token);
-        let status = match child {
-            Some(mut c) => c.wait().ok(),
-            None => return Err("Vista previa cancelada".into()),
-        };
-        if let Some(st) = status {
-            if !st.success() && copy_n + delete_n + move_n == 0 && errors.is_empty() {
+            let child = self.previews.lock().unwrap().remove(token);
+            let status = match child {
+                Some(mut c) => c.wait().ok(),
+                None => return Err("Vista previa cancelada".into()),
+            };
+            if let Some(st) = status
+                && !st.success()
+                && (copy_n, delete_n, move_n) == (before_copy, before_delete, before_move)
+                && errors.is_empty()
+            {
                 let detail = other_lines.last().cloned().unwrap_or_else(|| format!("rclone terminó con {st}"));
                 return Err(detail);
             }
@@ -476,6 +548,36 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With `office_lenient`, the first pass leaves the Office files out and the second
+    /// copies only them, by date, keeping them whatever their size or hash afterwards.
+    #[test]
+    fn office_files_in_a_second_pass() {
+        let mut t = task("sync", "/Users/ana", "Docs");
+        t.filters = vec!["- tmp/**".into()];
+        t.checksum = true;
+        t.create_empty_dirs = true;
+        assert!(!t.office_pass());
+        assert_eq!(t.cli_args()[3..5], ["--filter", "- tmp/**"]);
+        t.office_lenient = true;
+        let office = format!("- {}", sharepoint::office_pattern());
+        assert_eq!(t.cli_args()[3..7], ["--filter", office.as_str(), "--filter", "- tmp/**"]);
+        let a = t.office_run_args();
+        let not_office = format!("- {}", sharepoint::not_office_pattern());
+        assert_eq!(a[..7], ["sync", "/Users/ana/Docs", "b:", "--filter", not_office.as_str(), "--filter", "- tmp/**"]);
+        assert!(a.contains(&"--ignore-size".into()) && a.contains(&"--ignore-checksum".into()));
+        assert!(!a.contains(&"--checksum".into()) && !a.contains(&"--create-empty-src-dirs".into()));
+        assert!(t.process_job("task", Path::new("/l")).office.is_some());
+        // Asking about existing files leaves the Office files out of the search.
+        t.mode = "copy".into();
+        t.on_existing = "ask".into();
+        assert_eq!(t.detect().unwrap().args[3..5], ["--filter", office.as_str()]);
+        assert!(a.iter().all(|x| x != "--ignore-existing"));
+        assert!(t.office_run_args().contains(&"--ignore-existing".into()));
+        // A comparison has no second pass.
+        t.mode = "check".into();
+        assert!(!t.office_pass() && t.process_job("task", Path::new("/l")).office.is_none());
+    }
 
     #[test]
     fn full_paths() {

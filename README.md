@@ -26,9 +26,19 @@ Interfaz de escritorio para [rclone](https://rclone.org) en macOS y Windows.
   **reintentar** (vuelve a transferirlos desde el origen; rclone comprueba el hash al terminar),
   **verificar** (los compara con el origen sin cambiar nada, por hash o byte a byte) o **ignorar**.
   Cada reintento o verificación aparece en Transferencias y su resultado vuelve a la lista. Lo mismo
-  sirve para las diferencias de una comparación. Nada se hace solo: rclone ya reintenta cada
-  ejecución tres veces, y lo que quede lo decides tú. Una nueva ejecución de la misma tarea sustituye
-  la lista anterior. (Las copias simples del explorador solo muestran el error general.)
+  sirve para las diferencias de una comparación y para las copias del explorador. Nada se hace
+  solo: rclone ya reintenta cada tarea tres veces, y lo que quede lo decides tú. Una nueva
+  ejecución de la misma tarea (o la misma copia del explorador) sustituye la lista anterior.
+- **SharePoint y OneDrive para empresas**: SharePoint modifica los documentos de Office al recibirlos
+  (les añade metadatos), así que su tamaño y su hash nunca coinciden con el original. Cuando el origen
+  o el destino es un remoto OneDrive que no es personal, esos archivos (`.docx`, `.xlsx`, `.pptx`…)
+  aparecen aparte: una comparación los lista como «Modificados por SharePoint» sin contarlos como
+  diferencias, verificarlos solo comprueba que estén en el destino y reintentarlos los copia sin
+  comprobar tamaño ni hash (`--ignore-size --ignore-checksum`), para que rclone no descarte la copia.
+  Las tareas de copiar, sincronizar o mover tienen además la opción «Copiar los archivos de Office sin
+  comprobar el tamaño ni el hash» (se ofrece cuando un lado es SharePoint): la tarea copia primero todo
+  lo demás con todas las comprobaciones y después, en una segunda pasada con los mismos filtros, solo
+  los archivos de Office comparando la fecha, así que no se vuelven a subir en cada ejecución.
 - **Programación**: cada cierto tiempo, cada día o algunos días a una hora. Si la app estaba
   cerrada a esa hora, la tarea se ejecuta al abrirla.
 - **Transferencias** en vivo: progreso, velocidad, tiempo restante, detener, historial y límite

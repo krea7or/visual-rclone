@@ -30,6 +30,15 @@ export const CATEGORY: Record<IssueCategory, CategoryInfo> = {
     ],
     recommended: "retry",
   },
+  sharepoint: {
+    title: "Archivos de Office modificados por SharePoint",
+    what: "SharePoint (y OneDrive para empresas) añade sus propios metadatos a los documentos de Office al recibirlos, así que el archivo guardado ya no tiene el tamaño ni el hash del enviado, aunque el documento sea el mismo. rclone lo toma por una copia dañada y la descarta. No es un error de la copia ni se arregla copiando de nuevo.",
+    steps: [
+      "Reintenta: se copian otra vez sin comprobar el tamaño ni el hash, así que esta vez se quedan en el destino.",
+      "Verificar solo comprueba que estén en el destino: SharePoint siempre los cambia, así que compararlos byte a byte no sirve.",
+    ],
+    recommended: "retry",
+  },
   changed: {
     title: "Cambiaron mientras se copiaban",
     what: "Otra aplicación estaba escribiendo en ellos (una base de datos, una descarga, una máquina virtual…), así que la copia no sería fiable.",
@@ -216,7 +225,7 @@ function Group({
 function listText(set: IssueSet): string {
   const head = `${set.label}\n${set.src} ⟶ ${set.dst}\n\nArchivo\tCausa\tMensaje\tEstado\n`;
   const lines = set.items.map((i) => [i.path, CATEGORY[i.category]?.title ?? i.category, i.message, i.status ? STATUS_LABEL[i.status] : "Pendiente"].join("\t"));
-  return head + lines.join("\n") + (set.more ? `\n… y ${set.more} más (ver el registro)` : "") + "\n";
+  return head + lines.join("\n") + (set.more ? `\n… y ${set.more} más (${set.logPath ? "ver el registro" : "sin identificar"})` : "") + "\n";
 }
 
 export function IssuesDialog({ uid, onClose }: { uid: string; onClose: () => void }) {
@@ -276,11 +285,16 @@ export function IssuesDialog({ uid, onClose }: { uid: string; onClose: () => voi
     let runs = 0;
     try {
       for (const action of ["ignore", "retry", "verify"] as IssueAction[]) {
-        const paths = decided.filter((i) => draft[i.path] === action).map((i) => i.path);
-        const batch = action === "verify" ? VERIFY_BATCH : paths.length;
-        for (let k = 0; k < paths.length; k += batch) {
-          const started = await call<JobRecord | null>("job_fix", { uid, action, paths: paths.slice(k, k + batch), download });
-          if (started) runs++;
+        const chosen = decided.filter((i) => draft[i.path] === action);
+        // Office files SharePoint rewrote are retried and verified with other checks: they go in runs of their own.
+        const groups = action === "ignore" ? [chosen] : [chosen.filter((i) => i.category === "sharepoint"), chosen.filter((i) => i.category !== "sharepoint")];
+        for (const group of groups) {
+          const paths = group.map((i) => i.path);
+          const batch = action === "verify" ? VERIFY_BATCH : paths.length;
+          for (let k = 0; k < paths.length; k += batch) {
+            const started = await call<JobRecord | null>("job_fix", { uid, action, paths: paths.slice(k, k + batch), download });
+            if (started) runs++;
+          }
         }
       }
       const n = decided.length;
@@ -365,7 +379,13 @@ export function IssuesDialog({ uid, onClose }: { uid: string; onClose: () => voi
               )}
             </div>
           )}
-          {set.more > 0 && <div className="callout callout-info small">Hay {plural(set.more, "archivo más", "archivos más")} con error que no caben en la lista: están en el registro. Resuelve estos y vuelve a ejecutar la tarea.</div>}
+          {set.more > 0 && (
+            <div className="callout callout-info small">
+              {set.logPath
+                ? <>Hay {plural(set.more, "archivo más", "archivos más")} con error que no caben en la lista: están en el registro. Resuelve estos y vuelve a ejecutar la tarea.</>
+                : <>Hubo {plural(set.more, "error más", "errores más")} que rclone ya no recuerda de qué archivo eran. Resuelve estos y vuelve a copiar para reintentar el resto.</>}
+            </div>
+          )}
 
           {fixing > 0 && (
             <div className="busy-inline small">
