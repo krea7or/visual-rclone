@@ -100,6 +100,7 @@ export function ExplorerPage() {
       const r = await runTransfers(kind, src, plans, dst);
       const conflicts = r.conflicts ? `. ${plural(r.conflicts, "archivo ya existía", "archivos ya existían")} y espera${r.conflicts === 1 ? "" : "n"} tu decisión en Transferencias` : "";
       if (r.failed.length === 0) toast(`${kind === "copy" ? "Copiado" : "Movido"}: ${plural(r.ok, "elemento", "elementos")}${conflicts}`, r.conflicts ? "info" : "ok");
+      else if (r.issues) toast(`${r.failed.length} con error: ${plural(r.issues, "archivo no llegó bien", "archivos no llegaron bien")}. Revísalos en Transferencias para reintentarlos o verificarlos.`, "error");
       else toast(`${r.failed.length} con error. ${r.failed[0].name}: ${r.failed[0].error}`, "error");
     } finally {
       setRunning((n) => n - 1);

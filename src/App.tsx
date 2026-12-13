@@ -4,6 +4,7 @@ import { Sidebar, type NavItem } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { ConfirmDialog, Toasts } from "./components/Overlays";
 import { ConflictsHost } from "./features/transfers/ConflictsDialog";
+import { IssuesHost } from "./features/transfers/IssuesDialog";
 import { ExplorerPage } from "./features/explorer/ExplorerPage";
 import { HomePage } from "./features/home/HomePage";
 import { LogsPage } from "./features/logs/LogsPage";
@@ -60,6 +61,7 @@ function Shell() {
       <StatusBar />
       <Toasts />
       <ConflictsHost />
+      <IssuesHost />
       <ConfirmDialog />
     </div>
   );

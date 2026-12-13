@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// At most this many paths per list reach the UI; the counts are always complete.
-const LIST_LIMIT: usize = 5000;
+pub const LIST_LIMIT: usize = 5000;
 /// Per-file reasons ("md5 differ", "sizes differ"…) kept to label the lists.
 const REASON_LIMIT: usize = 4 * LIST_LIMIT;
 
@@ -42,7 +42,8 @@ pub struct Combined {
     missing_on_src: Bucket,
     differ: Bucket,
     failed: Bucket,
-    matching: usize,
+    /// Only the first paths are kept: verifications of a few files need them (issues.rs).
+    matching: Bucket,
 }
 
 impl Combined {
@@ -50,7 +51,7 @@ impl Combined {
         // "= path", "+ path"… Note that rclone's "+" means only in the source.
         let Some((sym, path)) = line.split_once(' ') else { return };
         match sym {
-            "=" => self.matching += 1,
+            "=" => self.matching.push(path),
             "+" => self.missing_on_dst.push(path),
             "-" => self.missing_on_src.push(path),
             "*" => self.differ.push(path),
@@ -60,7 +61,23 @@ impl Combined {
     }
 
     pub fn total(&self) -> usize {
-        self.matching + self.missing_on_dst.count + self.missing_on_src.count + self.differ.count + self.failed.count
+        self.matching.count + self.missing_on_dst.count + self.missing_on_src.count + self.differ.count + self.failed.count
+    }
+
+    /// Files found the same on both sides (the first `LIST_LIMIT`).
+    pub fn matching_paths(&self) -> &[String] {
+        &self.matching.paths
+    }
+
+    /// What is wrong with the destination, as (kind, path, how many in all):
+    /// "differ", "missing" (only in the source) and "unchecked". Files only in the
+    /// destination are not a problem to fix.
+    pub fn problems(&self) -> Vec<(&'static str, &[String], usize)> {
+        vec![
+            ("differ", &self.differ.paths, self.differ.count),
+            ("missing", &self.missing_on_dst.paths, self.missing_on_dst.count),
+            ("unchecked", &self.failed.paths, self.failed.count),
+        ]
     }
 }
 
@@ -77,6 +94,19 @@ pub struct Log {
 }
 
 impl Log {
+    /// Why rclone says this file differs or could not be checked.
+    pub fn reason(&self, path: &str) -> Option<&str> {
+        self.reasons.get(path).map(String::as_str)
+    }
+
+    pub fn errors(&self) -> &[String] {
+        &self.errors
+    }
+
+    pub fn size_only(&self) -> bool {
+        self.size_only
+    }
+
     pub fn add_line(&mut self, line: &str, v: Option<&Value>) {
         let Some(v) = v else {
             if !line.trim().is_empty() {
@@ -134,7 +164,7 @@ pub fn finish(c: &Combined, log: &Log, one_way: bool, exited_ok: bool) -> Result
     let r = &log.reasons;
     let result = json!({
         "oneWay": one_way,
-        "matchCount": c.matching,
+        "matchCount": c.matching.count,
         "missingOnDst": c.missing_on_dst.to_json(r),
         "missingOnSrc": c.missing_on_src.to_json(r),
         "differ": c.differ.to_json(r),
@@ -179,7 +209,8 @@ mod tests {
         for l in ["= igual.txt", "+ sub/falta.txt", "- solo destino.txt", "* distinto.txt", "! roto.txt", ""] {
             c.add_line(l);
         }
-        assert_eq!(c.matching, 1);
+        assert_eq!(c.matching.count, 1);
+        assert_eq!(c.matching_paths(), ["igual.txt"]);
         assert_eq!(c.missing_on_dst.paths, ["sub/falta.txt"]);
         assert_eq!(c.missing_on_src.paths, ["solo destino.txt"]);
         assert_eq!(c.differ.paths, ["distinto.txt"]);

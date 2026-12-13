@@ -6,6 +6,7 @@ import { useApp } from "../../app/store";
 import { formatBytes, formatDuration, formatSpeed, plural } from "../../lib/format";
 import { CompareDialog } from "../tasks/CompareDialog";
 import { ConflictsBadge } from "./ConflictsDialog";
+import { IssuesBadge } from "./IssuesDialog";
 import { checkProgressText, jobPercent } from "./progress";
 
 const KIND_LABEL: Record<string, string> = { copy: "Copia", move: "Movimiento", sync: "Sincronización", check: "Comparación" };
@@ -234,6 +235,16 @@ export function TransfersPage() {
                     )}
                     {j.conflicts && j.conflicts.total > 0 && j.conflicts.pending === 0 && (
                       <div className="muted small">{plural(j.conflicts.total, "conflicto resuelto", "conflictos resueltos")}</div>
+                    )}
+                    {j.issues && j.issues.pending + j.issues.fixing > 0 && (
+                      <div className="history-action">
+                        <IssuesBadge job={j} />
+                      </div>
+                    )}
+                    {j.issues && j.issues.fixed > 0 && j.issues.pending + j.issues.fixing === 0 && (
+                      <div className="muted small">
+                        {j.kind === "check" ? plural(j.issues.fixed, "diferencia resuelta", "diferencias resueltas") : plural(j.issues.fixed, "archivo con error resuelto", "archivos con error resueltos")}
+                      </div>
                     )}
                   </td>
                   <td className="num">

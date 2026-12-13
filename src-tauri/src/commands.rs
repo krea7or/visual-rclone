@@ -82,6 +82,35 @@ pub fn dispatch(app: &AppHandle, state: &AppState, cmd: &str, args: Value) -> Re
             let started = state.jobs.resolve(&state.daemon, &binary, &state.settings(), &state.file("resolve"), arg_str(&args, "uid")?, decisions)?;
             to_value(started)
         }
+        "job_issues" => to_value(
+            state
+                .jobs
+                .issues_of(arg_str(&args, "uid")?)
+                .ok_or("Esa lista de archivos con error ya no está disponible.")?,
+        ),
+        "job_fix" => {
+            let paths: Vec<String> = args
+                .get("paths")
+                .and_then(Value::as_array)
+                .ok_or("Faltan los archivos")?
+                .iter()
+                .filter_map(|p| p.as_str().map(String::from))
+                .collect();
+            let download = args.get("download").and_then(Value::as_bool).unwrap_or(false);
+            // Ignoring needs no rclone.
+            let binary = state.daemon.status().binary.unwrap_or_default();
+            let started = state.jobs.fix(
+                &state.daemon,
+                &binary,
+                &state.settings(),
+                &state.file("resolve"),
+                arg_str(&args, "uid")?,
+                arg_str(&args, "action")?,
+                paths,
+                download,
+            )?;
+            to_value(started)
+        }
         "jobs_list" => {
             let (jobs, summary) = state.jobs.snapshot();
             Ok(json!({ "jobs": jobs, "summary": summary }))

@@ -19,6 +19,16 @@ Interfaz de escritorio para [rclone](https://rclone.org) en macOS y Windows.
   los archivos que ya existen y son distintos quedan como conflictos: puedes decidir (sobrescribir,
   conservar el del destino o conservar ambos) mientras la tarea sigue o al terminar. Antes de sincronizar o mover se
   muestra una vista previa real (`rclone --dry-run`) con lo que se copiará y lo que se borrará.
+- **Archivos con error**: cuando un archivo falla (el hash o el tamaño no coincide al terminar de
+  copiarlo, cambió mientras se copiaba, falta permiso, el destino está lleno, error de red…), la
+  ejecución guarda la lista y la causa de cada uno. En Transferencias o en la tarea, «N archivos con
+  error» abre una ventana que los agrupa por causa, explica qué pasó y qué hacer, y permite
+  **reintentar** (vuelve a transferirlos desde el origen; rclone comprueba el hash al terminar),
+  **verificar** (los compara con el origen sin cambiar nada, por hash o byte a byte) o **ignorar**.
+  Cada reintento o verificación aparece en Transferencias y su resultado vuelve a la lista. Lo mismo
+  sirve para las diferencias de una comparación. Nada se hace solo: rclone ya reintenta cada
+  ejecución tres veces, y lo que quede lo decides tú. Una nueva ejecución de la misma tarea sustituye
+  la lista anterior. (Las copias simples del explorador solo muestran el error general.)
 - **Programación**: cada cierto tiempo, cada día o algunos días a una hora. Si la app estaba
   cerrada a esa hora, la tarea se ejecuta al abrirla.
 - **Transferencias** en vivo: progreso, velocidad, tiempo restante, detener, historial y límite
@@ -52,6 +62,7 @@ src-tauri/src/
   jobs.rs                Registro y seguimiento de trabajos asíncronos
   tasks.rs               Tareas guardadas y vista previa con --dry-run
   conflicts.rs           Conflictos de «Preguntarme»: búsqueda con --dry-run y resolución
+  issues.rs              Archivos con error: clasificación, reintentos y verificaciones
   scheduler.rs           Cálculo de cuándo toca una tarea programada
   mounts.rs              Montajes guardados y requisitos FUSE/NFS/WinFsp
   tray.rs                Icono en la barra de menús / bandeja

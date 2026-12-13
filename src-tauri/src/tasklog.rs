@@ -24,9 +24,11 @@ fn rank(level: &str) -> usize {
 }
 
 /// The `--log-level` to run rclone with: what the user asked for, but never quieter
-/// than NOTICE, because the app reads notices (summaries, "no common hash"…).
+/// than INFO, because the app reads notices (summaries, "no common hash"…) and the
+/// "Copied" lines that tell a file failed once but arrived on a later attempt.
+/// The log file still keeps only the level the user chose.
 pub fn run_level(level: &str) -> &'static str {
-    if rank(level) <= 1 { LEVELS[rank(level)] } else { "NOTICE" }
+    if rank(level) == 0 { "DEBUG" } else { "INFO" }
 }
 
 #[derive(Debug, Clone)]
@@ -149,11 +151,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn run_level_never_hides_notices() {
+    fn run_level_never_hides_transfers() {
         assert_eq!(run_level("DEBUG"), "DEBUG");
         assert_eq!(run_level("INFO"), "INFO");
-        assert_eq!(run_level("NOTICE"), "NOTICE");
-        assert_eq!(run_level("ERROR"), "NOTICE");
+        assert_eq!(run_level("NOTICE"), "INFO");
+        assert_eq!(run_level("ERROR"), "INFO");
     }
 
     #[test]

@@ -6,6 +6,7 @@ import type { JobRecord, Task } from "../../api/types";
 import { useApp } from "../../app/store";
 import { formatDate } from "../../lib/format";
 import { ConflictsBadge } from "../transfers/ConflictsDialog";
+import { IssuesBadge } from "../transfers/IssuesDialog";
 import { CompareDialog } from "./CompareDialog";
 import { PreviewDialog } from "./PreviewDialog";
 import { EXISTING_INFO, MODE_INFO, TaskEditor, emptyTask } from "./TaskEditor";
@@ -170,6 +171,7 @@ export function TasksPage() {
                       {!t.lastRun.success && <div className="text-danger small error-line">{t.lastRun.error}</div>}
                       <div className="history-action">
                         <ConflictsBadge job={jobs.find((j) => j.uid === t.lastRun?.jobUid)} />
+                        <IssuesBadge job={jobs.find((j) => j.uid === t.lastRun?.jobUid)} />
                       </div>
                     </>
                   ) : (

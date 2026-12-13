@@ -7,6 +7,8 @@ export interface TransferOutcome {
   failed: { name: string; error: string }[];
   /** Files that already existed in the destination and wait for a decision. */
   conflicts: number;
+  /** Files that failed inside folders, to retry or verify from Transferencias. */
+  issues: number;
 }
 
 /**
@@ -56,6 +58,7 @@ export async function runTransfers(kind: TransferKind, src: Location, plans: Tra
   }
   let ok = 0;
   let conflicts = 0;
+  let issues = 0;
   let pending = started;
   while (pending.length) {
     await sleep(700);
@@ -66,11 +69,12 @@ export async function runTransfers(kind: TransferKind, src: Location, plans: Tra
       else if (!rec.finished) still.push(j);
       else {
         conflicts += rec.conflicts?.pending ?? 0;
+        issues += rec.issues?.pending ?? 0;
         if (rec.success) ok++;
         else failed.push({ name: j.name, error: rec.error });
       }
     }
     pending = still;
   }
-  return { ok, failed, conflicts };
+  return { ok, failed, conflicts, issues };
 }

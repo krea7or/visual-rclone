@@ -2,6 +2,7 @@ mod commands;
 mod compare;
 mod conflicts;
 mod guard;
+mod issues;
 mod jobs;
 mod mounts;
 mod rclone;
@@ -53,7 +54,13 @@ fn notify_finished(app: &AppHandle, job: &JobRecord) {
         return;
     }
     let pending = job.conflicts.as_ref().map_or(0, |c| c.pending);
-    let (title, body) = if pending > 0 {
+    let failed = job.issues.as_ref().filter(|_| job.kind != "check").map_or(0, |i| i.pending);
+    let (title, body) = if failed > 0 {
+        (
+            format!("Archivos con error en {}", job.label),
+            format!("{} no se pudieron transferir bien. Revísalos en Transferencias para reintentarlos o verificarlos.", files(failed)),
+        )
+    } else if pending > 0 {
         (
             format!("Conflictos en {}", job.label),
             format!("{} ya existían en el destino y son distintos. Decide qué hacer con ellos en Transferencias.", files(pending)),

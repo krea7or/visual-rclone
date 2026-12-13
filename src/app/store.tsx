@@ -42,6 +42,9 @@ interface AppContextValue {
   /** Job whose conflicts window is open. */
   conflictsUid: string | null;
   openConflicts: (uid: string | null) => void;
+  /** Job whose files-with-errors window is open. */
+  issuesUid: string | null;
+  openIssues: (uid: string | null) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -55,6 +58,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [summary, setSummary] = useState<JobsSummary | null>(null);
   const [conflictsUid, setConflictsUid] = useState<string | null>(null);
+  const [issuesUid, setIssuesUid] = useState<string | null>(null);
   const toastId = useRef(0);
   const lastState = useRef<string | null>(null);
   const jobsKey = useRef("");
@@ -135,8 +139,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       closeConfirm,
       conflictsUid,
       openConflicts: setConflictsUid,
+      issuesUid,
+      openIssues: setIssuesUid,
     }),
-    [status, refreshStatus, remotes, refreshRemotes, page, toasts, toast, dismissToast, jobs, summary, refreshJobs, confirm, pendingConfirm, closeConfirm, conflictsUid],
+    [status, refreshStatus, remotes, refreshRemotes, page, toasts, toast, dismissToast, jobs, summary, refreshJobs, confirm, pendingConfirm, closeConfirm, conflictsUid, issuesUid],
   );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

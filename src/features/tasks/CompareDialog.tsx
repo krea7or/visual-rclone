@@ -117,7 +117,7 @@ interface Props {
  * job: closing this window leaves it running, and Transferencias can reopen it.
  */
 export function CompareDialog({ jobUid, onClose }: Props) {
-  const { jobs, refreshJobs, toast } = useApp();
+  const { jobs, refreshJobs, toast, openIssues } = useApp();
   const job = jobs.find((j) => j.uid === jobUid);
   const [result, setResult] = useState<CompareResult | null>(null);
   const [resultError, setResultError] = useState<string | null>(null);
@@ -167,6 +167,18 @@ export function CompareDialog({ jobUid, onClose }: Props) {
             </button>
           )}
           <span className="spacer" />
+          {job?.issues && job.issues.pending > 0 && (
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                onClose();
+                openIssues(jobUid);
+              }}
+              title="Copiar desde el origen, verificar o ignorar cada archivo"
+            >
+              Resolver {plural(job.issues.pending, "diferencia", "diferencias")}
+            </button>
+          )}
           {job && !finished && (
             <button className="btn btn-ghost" onClick={stop}>
               <Square size={12} /> Detener

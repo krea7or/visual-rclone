@@ -4,7 +4,8 @@
 //! progress and final results. Tasks run as their own `rclone` process instead, so
 //! each one can write its own log; a thread per process reads its progress.
 //! A copy or move that asks before overwriting also runs a second process that
-//! looks for conflicts while it copies (see conflicts.rs).
+//! looks for conflicts while it copies (see conflicts.rs). Every task process also
+//! keeps the files that failed, to retry or verify them later (see issues.rs).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use crate::compare;
 use crate::conflicts::{self, ConflictInfo, ConflictSet, Conflicts, Detector};
+use crate::issues::{self, Collector, FixOf, IssueInfo, IssueSet, Issues, RunEnd};
 use crate::rclone::{Daemon, app_log, cli_command, random_hex};
 use crate::settings::{Settings, read_json, write_json};
 use crate::tasklog::{LogTarget, LogWriter};
@@ -55,7 +57,11 @@ pub struct JobRecord {
     /// Output only: filled from `Conflicts` whenever the list is read.
     #[serde(skip_deserializing)]
     pub conflicts: Option<ConflictInfo>,
-    /// For a run that applies conflict decisions: the run they came from.
+    /// Files that failed in this run. Output only: filled from `Issues`.
+    #[serde(skip_deserializing)]
+    pub issues: Option<IssueInfo>,
+    /// For a run that applies conflict decisions, or retries or verifies files with
+    /// errors: the run they came from.
     pub parent_uid: Option<String>,
 }
 
@@ -105,6 +111,8 @@ pub struct ProcessJob {
     pub parent_uid: Option<String>,
     /// A temporary file to delete when the run ends.
     pub cleanup: Option<PathBuf>,
+    /// Retries or verifies files with errors of another run, where its result goes.
+    pub fix: Option<FixOf>,
 }
 
 /// The dry run that finds conflicts, and when to tell the user about them.
@@ -136,6 +144,7 @@ pub struct Jobs {
     /// Latest compare results by job uid, newest last.
     results: Arc<Mutex<VecDeque<(String, Value)>>>,
     pub conflicts: Arc<Conflicts>,
+    pub issues: Arc<Issues>,
 }
 
 pub fn now_ms() -> u64 {
@@ -160,8 +169,11 @@ impl Jobs {
         }
         let conflicts = Conflicts::load(file.with_file_name("conflicts.json"));
         conflicts.retain(|uid| list.iter().any(|j| j.uid == uid));
+        let issues = Issues::load(file.with_file_name("issues.json"));
+        issues.retain(|uid| list.iter().any(|j| j.uid == uid));
         Self {
             conflicts: Arc::new(conflicts),
+            issues: Arc::new(issues),
             list: Arc::new(Mutex::new(list)),
             file,
             procs: Arc::new(Mutex::new(HashMap::new())),
@@ -174,10 +186,12 @@ impl Jobs {
         let finished: Vec<&JobRecord> = list.iter().filter(|j| j.finished).collect();
         let _ = write_json(&self.file, &finished);
         self.conflicts.retain(|uid| list.iter().any(|j| j.uid == uid));
+        self.issues.retain(|uid| list.iter().any(|j| j.uid == uid));
     }
 
     fn with_conflicts(&self, mut rec: JobRecord) -> JobRecord {
         rec.conflicts = self.conflicts.info(&rec.uid);
+        rec.issues = self.issues.info(&rec.uid);
         rec
     }
 
@@ -281,7 +295,26 @@ impl Jobs {
         let (list, procs, ended, results, uid) =
             (self.list.clone(), self.procs.clone(), self.ended.clone(), self.results.clone(), rec.uid.clone());
         let conflicts = self.conflicts.clone();
+        let issue_sets = self.issues.clone();
         let cleanup = req.cleanup.clone();
+        let fix = req.fix.clone();
+        // Where this run's files with errors go, and which earlier runs it replaces.
+        let base = IssueSet {
+            uid: rec.uid.clone(),
+            key: match &rec.task_id {
+                Some(t) => format!("task:{t}"),
+                None => format!("{}|{}|{}", rec.kind, rec.src.as_deref().unwrap_or(""), rec.dst.as_deref().unwrap_or("")),
+            },
+            label: rec.label.clone(),
+            kind: rec.kind.clone(),
+            origin: rec.origin.clone(),
+            src: rec.src.clone().unwrap_or_default(),
+            dst: rec.dst.clone().unwrap_or_default(),
+            log_path: rec.log_path.clone(),
+            ..Default::default()
+        };
+        // A run that applies conflict decisions only touches a few files: it replaces nothing.
+        let complete_run = req.parent_uid.is_none();
         std::thread::spawn(move || {
             // Conflicts are found while the run copies everything else.
             let detection = detector.map(|derr| {
@@ -325,6 +358,7 @@ impl Jobs {
                 })
             });
             let mut check_log = compare::Log::default();
+            let mut collector = if fix.is_some() { Collector::tracking_done() } else { Collector::default() };
             let mut summary: Option<String> = None;
             let mut last_error: Option<String> = None;
             let mut last_plain: Option<String> = None;
@@ -345,6 +379,9 @@ impl Jobs {
                         rec.stats = Some(stats.clone());
                     }
                     continue;
+                }
+                if compare_one_way.is_none() {
+                    collector.line(&v);
                 }
                 let msg = v.get("msg").and_then(Value::as_str).unwrap_or("").to_string();
                 let level = v.get("level").and_then(Value::as_str).unwrap_or("");
@@ -371,6 +408,7 @@ impl Jobs {
                 let _ = std::fs::remove_file(f);
             }
             let mut result: Option<Value> = None;
+            let stopped = status.is_none();
             let (success, error) = match (status, compare_one_way, &combined) {
                 (None, ..) => (false, "Detenido".to_string()),
                 (Some(Ok(st)), Some(one_way), Some(c)) => match compare::finish(c, &check_log, one_way, st.success()) {
@@ -396,6 +434,31 @@ impl Jobs {
                     log.note(&format!("Conflicto, ya existe en el destino: {} ({reason})", item.path));
                 }
                 outcome.push_str(&format!(". {} en conflicto, esperando una decisión", c.items.len()));
+            }
+            let end = RunEnd { stopped, ok: success, error: error.clone() };
+            match &fix {
+                Some(f) => {
+                    let results = if f.action == "verify" {
+                        issues::verify_results(f, combined.as_ref(), &check_log, &end)
+                    } else {
+                        issues::retry_results(f, &collector, &end)
+                    };
+                    let fixed = results.iter().filter(|r| r.status == "fixed").count();
+                    outcome.push_str(&format!(". {fixed} de {} archivos resueltos", results.len()));
+                    issue_sets.finish_fix(&f.parent, results);
+                }
+                None => {
+                    let set = match (compare_one_way, &combined) {
+                        (Some(_), Some(c)) if result.is_some() => issues::from_compare(base, c, &check_log),
+                        (Some(_), _) => base,
+                        (None, _) => collector.into_set(base, success),
+                    };
+                    let failed = set.items.len() + set.more;
+                    if failed > 0 && compare_one_way.is_none() {
+                        outcome.push_str(&format!(". {failed} archivos con error"));
+                    }
+                    issue_sets.record(set, complete_run && !stopped);
+                }
             }
             log.finish(&outcome);
             if let Some(r) = &result {
@@ -461,6 +524,7 @@ impl Jobs {
                 detect: None,
                 parent_uid: Some(uid.to_string()),
                 cleanup: Some(list.clone()),
+                fix: None,
             };
             match self.start_process(daemon, binary, settings, req) {
                 Ok(rec) => {
@@ -477,6 +541,86 @@ impl Jobs {
         }
         self.conflicts.decide(uid, &decisions);
         Ok(started)
+    }
+
+    /// Retries, verifies or ignores files with errors of run `uid`. Retrying and
+    /// verifying start a run of their own (returned), which writes to the same log.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fix(
+        &self,
+        daemon: &Daemon,
+        binary: &str,
+        settings: &Settings,
+        tmp_dir: &Path,
+        uid: &str,
+        action: &str,
+        paths: Vec<String>,
+        download: bool,
+    ) -> Result<Option<JobRecord>, String> {
+        let set = self.issues.get(uid).ok_or("Esa lista de archivos con error ya no está disponible.")?;
+        if !issues::ACTIONS.contains(&action) {
+            return Err(format!("Acción desconocida: {action}"));
+        }
+        let wanted: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let paths: Vec<String> = set
+            .items
+            .iter()
+            .filter(|i| i.status.is_empty() && wanted.contains(i.path.as_str()))
+            .filter(|i| action == "ignore" || issues::fixable(&i.category))
+            .map(|i| i.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Err("Ninguno de esos archivos está pendiente.".into());
+        }
+        if action == "ignore" {
+            self.issues.mark(uid, &paths, "ignored", "Ignorado: se deja como está.", false);
+            return Ok(None);
+        }
+        if binary.is_empty() {
+            return Err("rclone no está disponible".into());
+        }
+        if action == "verify" && paths.len() > issues::MAX_VERIFY {
+            return Err(format!("Se pueden verificar como mucho {} archivos a la vez.", issues::MAX_VERIFY));
+        }
+        std::fs::create_dir_all(tmp_dir).map_err(|e| format!("No se pudo crear {}: {e}", tmp_dir.display()))?;
+        let list = tmp_dir.join(format!("{uid}-{action}-{}.txt", random_hex(4)));
+        std::fs::write(&list, format!("{}\n", paths.join("\n"))).map_err(|e| format!("No se pudo escribir {}: {e}", list.display()))?;
+        let fix = FixOf { parent: uid.to_string(), action: action.to_string(), paths: paths.clone(), download };
+        let files = if paths.len() == 1 { "1 archivo".to_string() } else { format!("{} archivos", paths.len()) };
+        let (word, kind, note) = if action == "verify" {
+            ("verificar", "check".to_string(), "Verificando…")
+        } else {
+            let word = if set.kind == "check" { "copiar del origen" } else { "reintentar" };
+            (word, issues::retry_verb(&set).to_string(), "Reintentando…")
+        };
+        let req = ProcessJob {
+            label: format!("{} · {word} {files}", set.label),
+            kind,
+            origin: set.origin.clone(),
+            task_id: None,
+            src: Some(set.src.clone()),
+            dst: Some(set.dst.clone()),
+            args: issues::fix_args(&set, &fix, &list),
+            log: set.log_path.as_ref().map(|p| LogTarget { path: p.into(), level: "INFO".into(), progress_every: 0 }),
+            compare: (action == "verify").then_some(true),
+            detect: None,
+            parent_uid: Some(uid.to_string()),
+            cleanup: Some(list.clone()),
+            fix: Some(fix),
+        };
+        self.issues.mark(uid, &paths, "fixing", note, false);
+        match self.start_process(daemon, binary, settings, req) {
+            Ok(rec) => Ok(Some(rec)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&list);
+                self.issues.mark(uid, &paths, "", "", true);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn issues_of(&self, uid: &str) -> Option<IssueSet> {
+        self.issues.get(uid)
     }
 
     pub fn conflicts_of(&self, uid: &str) -> Option<ConflictSet> {
@@ -549,10 +693,10 @@ impl Jobs {
         (list, s)
     }
 
-    /// Empties the history, except runs with conflicts still waiting for a decision.
+    /// Empties the history, except runs with conflicts or files with errors still waiting for a decision.
     pub fn clear_finished(&self) {
         let mut list = self.list.lock().unwrap();
-        list.retain(|j| !j.finished || self.conflicts.has_pending(&j.uid));
+        list.retain(|j| !j.finished || self.conflicts.has_pending(&j.uid) || self.issues.has_pending(&j.uid));
         self.persist(&list);
     }
 
@@ -737,6 +881,97 @@ mod tests {
         assert_eq!(fs::read_to_string(dst.join("sub").join(old)).unwrap(), "destino b");
         assert_eq!(jobs.get(&rec.uid).unwrap().conflicts.map(|c| c.pending), Some(0));
         // Nothing left in the temporary lists.
+        assert_eq!(fs::read_dir(root.join("resolve")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn issue<'a>(set: &'a IssueSet, path: &str) -> &'a issues::Issue {
+        set.items.iter().find(|i| i.path == path).unwrap_or_else(|| panic!("{path} no está en {:?}", set.items))
+    }
+
+    /// Files that fail are kept with their run; once the cause is fixed they can be
+    /// verified and retried, each as a run of its own that reports back.
+    #[cfg(unix)]
+    #[test]
+    fn failed_files_can_be_verified_and_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(binary) = bundled_rclone() else {
+            eprintln!("sin rclone en src-tauri/binaries: prueba omitida");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("vr-issues-{}", random_hex(4)));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        write(&src.join("ok.txt"), "bien");
+        write(&src.join("a.txt"), "sin permiso a");
+        write(&src.join("sub/b.txt"), "sin permiso b");
+        let lock = |p: &Path, mode: u32| fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        lock(&src.join("a.txt"), 0o000);
+        lock(&src.join("sub/b.txt"), 0o000);
+
+        let logs: Logs = Arc::new(Mutex::new(LogBuffer::default()));
+        let daemon = Daemon::new(logs, root.join("rcd.pid"));
+        let jobs = Jobs::load(root.join("jobs.json"));
+        let settings = Settings { extra_flags: "--retries 1".into(), ..Default::default() };
+        let task = Task {
+            id: "t1".into(),
+            name: "prueba".into(),
+            mode: "copy".into(),
+            src: Loc { fs: src.display().to_string(), path: String::new() },
+            dst: Loc { fs: dst.display().to_string(), path: String::new() },
+            ..Default::default()
+        };
+        let rec = jobs.start_process(&daemon, &binary, &settings, task.process_job("task", &root.join("logs"))).unwrap();
+        let rec = wait(&jobs, &rec.uid);
+        assert!(!rec.success);
+        assert_eq!(rec.issues.as_ref().map(|i| (i.total, i.pending)), Some((2, 2)));
+        let set = jobs.issues_of(&rec.uid).unwrap();
+        // On macOS a local copy reports "errno -1" rather than "permission denied".
+        assert_eq!(issue(&set, "sub/b.txt").attempts, 1);
+        assert!(issue(&set, "a.txt").message.contains("a.txt"));
+        let log = fs::read_to_string(rec.log_path.as_ref().unwrap()).unwrap();
+        assert!(log.contains("2 archivos con error"), "{log}");
+
+        lock(&src.join("a.txt"), 0o644);
+        lock(&src.join("sub/b.txt"), 0o644);
+        let fix = |action: &str, path: &str| {
+            let j = jobs.fix(&daemon, &binary, &settings, &root.join("resolve"), &rec.uid, action, vec![path.into()], false).unwrap().unwrap();
+            assert_eq!(jobs.issues_of(&rec.uid).unwrap().items.iter().filter(|i| i.status == "fixing").count(), 1);
+            wait(&jobs, &j.uid)
+        };
+        // Verifying changes nothing: the file is still missing.
+        fix("verify", "a.txt");
+        let set = jobs.issues_of(&rec.uid).unwrap();
+        assert_eq!((issue(&set, "a.txt").status.as_str(), issue(&set, "a.txt").category.as_str()), ("", "missing"));
+        assert!(!dst.join("a.txt").exists());
+        // Retrying copies it; verifying then confirms it by hash.
+        let j = fix("retry", "a.txt");
+        assert!(j.success, "{}", j.error);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "sin permiso a");
+        assert_eq!(issue(&jobs.issues_of(&rec.uid).unwrap(), "a.txt").status, "fixed");
+        assert!(jobs.fix(&daemon, &binary, &settings, &root.join("resolve"), &rec.uid, "retry", vec!["a.txt".into()], false).is_err());
+        jobs.fix(&daemon, &binary, &settings, &root.join("resolve"), &rec.uid, "ignore", vec!["sub/b.txt".into()], false).unwrap();
+        let info = jobs.get(&rec.uid).unwrap().issues.unwrap();
+        assert_eq!((info.pending, info.fixed), (0, 1));
+
+        // A comparison turns what differs into files to fix.
+        write(&dst.join("ok.txt"), "cambiado en el destino");
+        let check = Task { id: "t2".into(), mode: "check".into(), one_way: true, ..task.clone() };
+        let c = jobs.start_process(&daemon, &binary, &settings, check.process_job("task", &root.join("logs"))).unwrap();
+        let c = wait(&jobs, &c.uid);
+        let set = jobs.issues_of(&c.uid).unwrap();
+        assert_eq!(issue(&set, "ok.txt").category, "differ");
+        assert_eq!(issue(&set, "sub/b.txt").category, "missing");
+        let j = jobs.fix(&daemon, &binary, &settings, &root.join("resolve"), &c.uid, "retry", vec!["ok.txt".into(), "sub/b.txt".into()], false).unwrap().unwrap();
+        assert!(wait(&jobs, &j.uid).success);
+        assert_eq!(fs::read_to_string(dst.join("ok.txt")).unwrap(), "bien");
+        assert_eq!(jobs.get(&c.uid).unwrap().issues.map(|i| (i.pending, i.fixed)), Some((0, 2)));
+
+        // Running the copy again replaces what the first run left pending.
+        write(&src.join("c.txt"), "nuevo");
+        lock(&src.join("c.txt"), 0o000);
+        let again = wait(&jobs, &jobs.start_process(&daemon, &binary, &settings, task.process_job("task", &root.join("logs"))).unwrap().uid);
+        assert_eq!(again.issues.map(|i| i.pending), Some(1));
+        lock(&src.join("c.txt"), 0o644);
         assert_eq!(fs::read_dir(root.join("resolve")).unwrap().count(), 0);
         let _ = fs::remove_dir_all(root);
     }

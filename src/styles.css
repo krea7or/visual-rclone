@@ -440,4 +440,14 @@ th.col-size .th-btn { text-align: right; }
 .conflict-side.newer { color: var(--ink); }
 .newer-mark { color: var(--signal); }
 .conflict-more { margin-top: 8px; gap: 12px; }
+.issue-badge { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
+.issue-group { margin-top: 14px; }
+.issue-group-head { padding: 10px 12px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r-md) var(--r-md) 0 0; border-bottom: 0; }
+.issue-group-head h3 { margin: 0 0 4px; font-size: 14px; }
+.issue-group-head p { margin: 0 0 4px; }
+.issue-group-head .row { margin-top: 8px; }
+.issue-steps { margin: 0; padding-left: 18px; }
+.issue-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; -webkit-user-select: text; }
+.issue-general p { margin: 6px 0; }
+.issue-general .mono { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .conflict-badge { color: color-mix(in srgb, var(--signal) 75%, var(--ink)); border-color: color-mix(in srgb, var(--signal) 55%, var(--line)); }

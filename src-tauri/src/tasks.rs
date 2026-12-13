@@ -232,6 +232,7 @@ impl Task {
             detect: self.detect(),
             parent_uid: None,
             cleanup: None,
+            fix: None,
         }
     }
 
@@ -533,7 +534,7 @@ mod tests {
         let a = t.run_args();
         assert_eq!(&a[4..6], ["--combined", "-"]);
         let i = a.iter().position(|x| x == "--log-level").unwrap();
-        assert_eq!(a[i + 1], "NOTICE");
+        assert_eq!(a[i + 1], "INFO");
     }
 
     #[test]

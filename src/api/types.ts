@@ -63,6 +63,64 @@ export interface ConflictSet {
   items: ConflictItem[];
 }
 
+/**
+ * Why a file failed: "integrity" (hash or size did not match after the transfer),
+ * "changed" (modified while copied), "delete" (could not be deleted from the
+ * destination)… and, from a comparison, "differ", "missing" and "unchecked".
+ */
+export type IssueCategory =
+  | "integrity"
+  | "changed"
+  | "delete"
+  | "permission"
+  | "space"
+  | "unsupported"
+  | "notfound"
+  | "network"
+  | "differ"
+  | "missing"
+  | "unchecked"
+  | "other";
+
+/** "" pending, "fixing" (a retry or verification is running), "stale": a later run of the same task replaced it. */
+export type IssueStatus = "" | "fixing" | "fixed" | "ignored" | "stale";
+
+/** "retry" transfers again from the source; "verify" compares without changing anything. */
+export type IssueAction = "retry" | "verify" | "ignore";
+
+/** What the job list shows about a run's files with errors. */
+export interface IssueInfo {
+  total: number;
+  pending: number;
+  fixing: number;
+  fixed: number;
+  /** Errors not tied to one file. */
+  general: number;
+}
+
+export interface IssueItem {
+  path: string;
+  category: IssueCategory;
+  message: string;
+  attempts: number;
+  status: IssueStatus;
+  note: string;
+}
+
+export interface IssueSet {
+  uid: string;
+  label: string;
+  kind: string;
+  origin: string;
+  src: string;
+  dst: string;
+  logPath: string | null;
+  general: string[];
+  /** Files with errors beyond the ones listed. */
+  more: number;
+  items: IssueItem[];
+}
+
 export interface LogLine {
   seq: number;
   time: string;
@@ -133,7 +191,9 @@ export interface JobRecord {
   stats: CoreStats | null;
   /** Files that already existed in the destination (policy "ask"). */
   conflicts?: ConflictInfo | null;
-  /** For a run that applies conflict decisions: the run they came from. */
+  /** Files that failed (or, in a comparison, differ). */
+  issues?: IssueInfo | null;
+  /** For a run that applies conflict decisions, or retries or verifies files: the run they came from. */
   parentUid?: string | null;
 }
 
