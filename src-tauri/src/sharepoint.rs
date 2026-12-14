@@ -24,8 +24,20 @@ use crate::settings::Settings;
 
 pub const CATEGORY: &str = "sharepoint";
 
-/// Files SharePoint rewrites on upload: Office Open XML documents, templates and macros.
-const OFFICE: [&str; 13] = ["docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltx", "xltm", "pptx", "pptm", "potx", "potm", "vsdx"];
+/// Files SharePoint rewrites: it writes the library's columns into the document's
+/// own properties (property demotion) when it stores it and when it serves it. That
+/// covers the Office Open XML formats and also the old binary ones (.doc, .xls,
+/// .ppt…, OLE compound documents), whose size then changes as much as a .docx's.
+const OFFICE: [&str; 39] = [
+    // Word
+    "docx", "docm", "dotx", "dotm", "doc", "dot",
+    // Excel
+    "xlsx", "xlsm", "xlsb", "xltx", "xltm", "xlam", "xls", "xlt", "xla",
+    // PowerPoint
+    "pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "ppam", "sldx", "sldm", "ppt", "pps", "pot",
+    // Visio, Publisher and Project
+    "vsdx", "vsdm", "vssx", "vssm", "vstx", "vstm", "vsd", "vss", "vst", "pub", "mpp", "mpt",
+];
 
 pub fn is_office(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, ext)| OFFICE.iter().any(|o| o.eq_ignore_ascii_case(ext)))
@@ -142,14 +154,60 @@ mod tests {
         assert!(!involved(&r, "/Users/ana/tenantA:x", "C:\\Docs"));
 
         assert!(is_office("Informes/Q3.DOCX") && is_office("a.xlsm") && !is_office("a.pdf") && !is_office("docx"));
+        // The old binary formats too: SharePoint changes their size just the same.
+        assert!(is_office("Excel/0580-JV_Tabla Resumen.xls") && is_office("a.DOC") && is_office("a.ppt") && is_office("a.xlsb"));
+        assert!(!is_office("a.xl") && !is_office("a.xlsxx") && !is_office("a.docs") && !is_office("a.msg"));
+        assert_eq!(category(true, "Memoria Pluvial.xls", "integrity"), CATEGORY);
         assert_eq!(category(true, "a.xlsx", "integrity"), CATEGORY);
         assert_eq!(category(true, "a.xlsx", "differ"), CATEGORY);
         assert_eq!(category(true, "a.xlsx", "network"), "network");
         assert_eq!(category(true, "a.txt", "differ"), "differ");
         assert_eq!(category(false, "a.xlsx", "differ"), "differ");
 
-        assert!(office_pattern().starts_with("*.{{(?i)(docx|docm|") && office_pattern().ends_with("|vsdx)}}"));
+        assert!(office_pattern().starts_with("*.{{(?i)(docx|docm|") && office_pattern().ends_with("|mpt)}}"));
         let not = not_office_pattern();
-        assert!(not.starts_with(r"{{(?i)[^./]*|[^/]*\.(?:|[^./dpvx][^./]*|d(?:|[^./o][^./]*|o(?:") && not.ends_with(")}}"), "{not}");
+        assert!(not.starts_with(r"{{(?i)[^./]*|[^/]*\.(?:|[^./dmpsvx][^./]*|d(?:|[^./o][^./]*|o(?:") && not.ends_with(")}}"), "{not}");
+    }
+
+    /// rclone itself splits files with the two patterns: each file goes in exactly one
+    /// pass, whatever the case of its extension, and only the Office files in the second.
+    #[test]
+    fn rclone_splits_office_files_from_the_rest() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        let Some(binary) = std::fs::read_dir(dir).ok().and_then(|d| {
+            d.flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rclone-")))
+        }) else {
+            eprintln!("sin rclone en src-tauri/binaries: prueba omitida");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("vr-sp-{}", std::process::id()));
+        let office = ["a.docx", "b.XLS", "c.doc", "d.ppt", "e.xlsb", "f.Pps", "g.vsd", "h.xlsm", "sub/i.pptx", "x.y/j.xlt"];
+        let rest = ["a.txt", "b.xl", "c.xlsxx", "d.docs", "e.pdf", "f", "g.msg", "h.xlsx.bak", "sub/i.p", "x.docx/k", "l.xla.zip"];
+        for f in office.iter().chain(&rest) {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        let list = |rule: String| {
+            let out = std::process::Command::new(&binary)
+                .args(["lsf", "-R", "--files-only", "--filter", &rule])
+                .arg(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
+            v.sort();
+            v
+        };
+        let sorted = |l: &[&str]| {
+            let mut v: Vec<String> = l.iter().map(|s| s.to_string()).collect();
+            v.sort();
+            v
+        };
+        // The first pass leaves the Office files out; the second leaves everything else out.
+        assert_eq!(list(format!("- {}", office_pattern())), sorted(&rest));
+        assert_eq!(list(format!("- {}", not_office_pattern())), sorted(&office));
+        assert!(office.iter().all(|f| is_office(f)) && rest.iter().all(|f| !is_office(f)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
