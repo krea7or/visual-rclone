@@ -31,7 +31,8 @@ Interfaz de escritorio para [rclone](https://rclone.org) en macOS y Windows.
   ejecución de la misma tarea (o la misma copia del explorador) sustituye la lista anterior.
 - **SharePoint y OneDrive para empresas**: SharePoint modifica los documentos de Office al recibirlos
   (les añade metadatos), así que su tamaño y su hash nunca coinciden con el original. Cuando el origen
-  o el destino es un remoto OneDrive que no es personal, esos archivos (`.docx`, `.xlsx`, `.pptx`…)
+  o el destino es un remoto OneDrive que no es personal, esos archivos (`.docx`, `.xlsx`, `.pptx`…, y
+  también los formatos antiguos `.doc`, `.xls`, `.ppt`…, además de Visio, Publisher y Project)
   aparecen aparte: una comparación los lista como «Modificados por SharePoint» sin contarlos como
   diferencias, verificarlos solo comprueba que estén en el destino y reintentarlos los copia sin
   comprobar tamaño ni hash (`--ignore-size --ignore-checksum`), para que rclone no descarte la copia.
