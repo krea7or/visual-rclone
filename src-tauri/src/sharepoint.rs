@@ -28,7 +28,8 @@ pub const CATEGORY: &str = "sharepoint";
 /// own properties (property demotion) when it stores it and when it serves it. That
 /// covers the Office Open XML formats and also the old binary ones (.doc, .xls,
 /// .ppt…, OLE compound documents), whose size then changes as much as a .docx's.
-const OFFICE: [&str; 39] = [
+/// Outlook's .msg messages are OLE compound documents too, and change the same way.
+const OFFICE: [&str; 40] = [
     // Word
     "docx", "docm", "dotx", "dotm", "doc", "dot",
     // Excel
@@ -37,6 +38,8 @@ const OFFICE: [&str; 39] = [
     "pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "ppam", "sldx", "sldm", "ppt", "pps", "pot",
     // Visio, Publisher and Project
     "vsdx", "vsdm", "vssx", "vssm", "vstx", "vstm", "vsd", "vss", "vst", "pub", "mpp", "mpt",
+    // Outlook
+    "msg",
 ];
 
 pub fn is_office(path: &str) -> bool {
@@ -156,7 +159,8 @@ mod tests {
         assert!(is_office("Informes/Q3.DOCX") && is_office("a.xlsm") && !is_office("a.pdf") && !is_office("docx"));
         // The old binary formats too: SharePoint changes their size just the same.
         assert!(is_office("Excel/0580-JV_Tabla Resumen.xls") && is_office("a.DOC") && is_office("a.ppt") && is_office("a.xlsb"));
-        assert!(!is_office("a.xl") && !is_office("a.xlsxx") && !is_office("a.docs") && !is_office("a.msg"));
+        assert!(!is_office("a.xl") && !is_office("a.xlsxx") && !is_office("a.docs") && !is_office("a.msgx"));
+        assert!(is_office("Correos/Re: oferta.MSG"));
         assert_eq!(category(true, "Memoria Pluvial.xls", "integrity"), CATEGORY);
         assert_eq!(category(true, "a.xlsx", "integrity"), CATEGORY);
         assert_eq!(category(true, "a.xlsx", "differ"), CATEGORY);
@@ -164,7 +168,7 @@ mod tests {
         assert_eq!(category(true, "a.txt", "differ"), "differ");
         assert_eq!(category(false, "a.xlsx", "differ"), "differ");
 
-        assert!(office_pattern().starts_with("*.{{(?i)(docx|docm|") && office_pattern().ends_with("|mpt)}}"));
+        assert!(office_pattern().starts_with("*.{{(?i)(docx|docm|") && office_pattern().ends_with("|mpt|msg)}}"));
         let not = not_office_pattern();
         assert!(not.starts_with(r"{{(?i)[^./]*|[^/]*\.(?:|[^./dmpsvx][^./]*|d(?:|[^./o][^./]*|o(?:") && not.ends_with(")}}"), "{not}");
     }
@@ -181,8 +185,8 @@ mod tests {
             return;
         };
         let root = std::env::temp_dir().join(format!("vr-sp-{}", std::process::id()));
-        let office = ["a.docx", "b.XLS", "c.doc", "d.ppt", "e.xlsb", "f.Pps", "g.vsd", "h.xlsm", "sub/i.pptx", "x.y/j.xlt"];
-        let rest = ["a.txt", "b.xl", "c.xlsxx", "d.docs", "e.pdf", "f", "g.msg", "h.xlsx.bak", "sub/i.p", "x.docx/k", "l.xla.zip"];
+        let office = ["a.docx", "b.XLS", "c.doc", "d.ppt", "e.xlsb", "f.Pps", "g.vsd", "h.xlsm", "sub/i.pptx", "x.y/j.xlt", "g.msg"];
+        let rest = ["a.txt", "b.xl", "c.xlsxx", "d.docs", "e.pdf", "f", "g.msgx", "h.xlsx.bak", "sub/i.p", "x.docx/k", "l.xla.zip"];
         for f in office.iter().chain(&rest) {
             let p = root.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

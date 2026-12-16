@@ -406,7 +406,7 @@ export function TaskEditor({ initial, onClose, onSaved }: { initial: Task; onClo
             <span>
               Copiar los archivos de Office sin comprobar el tamaño ni el hash{onSharePoint && !task.officeLenient ? " (recomendado con SharePoint)" : ""}
               <span className="field-help block">
-                SharePoint y OneDrive para empresas modifican los documentos de Office (.docx, .xlsx, .pptx… y también los antiguos .doc, .xls, .ppt…) al recibirlos, así que nunca coinciden con el original:
+                SharePoint y OneDrive para empresas modifican los documentos de Office (.docx, .xlsx, .pptx… y también los antiguos .doc, .xls, .ppt…, y los mensajes de Outlook .msg) al recibirlos, así que nunca coinciden con el original:
                 rclone descartaría la copia y los volvería a subir en cada ejecución. Con esta opción, la tarea copia primero todo lo demás con todas las comprobaciones y
                 después, en una segunda pasada, los archivos de Office comparando solo la fecha.
                 {task.onExisting === "ask" && (task.mode === "copy" || task.mode === "move") && " Con «Preguntarme», los archivos de Office que ya existen en el destino se conservan sin preguntar."}
