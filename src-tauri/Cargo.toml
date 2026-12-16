@@ -1,6 +1,6 @@
 [package]
 name = "visual-rclone"
-version = "0.5.1"
+version = "0.5.2"
 description = "Interfaz visual de escritorio para rclone"
 authors = ["Visual Rclone"]
 edition = "2024"
